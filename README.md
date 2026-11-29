@@ -521,6 +521,78 @@ entry in the scalar-op table. For a new activation to appear in
 differentiable SSA graphs it also needs a table entry, a `morph-<op>`
 constructor, a VJP rule in `ssa-vjp` and a case in `rebuild-morphism`.
 
+## Stop-gradient
+
+`morph-stop-gradient` (`array-morphisms-structural-ops`) and
+`var-stop-gradient` (`array-morphisms-grad`) return their input unchanged,
+but no gradient passes through them:
+
+```scheme
+(define z-next (var-stop-gradient (var-tanh (var+ (var-matmul z w) x))))
+```
+
+In an SSA program a stop-gradient is a view, so it copies nothing.
+`ssa-vjp` emits no backward bindings for a part of the program that a
+loss reaches only through a stop-gradient. That part costs a forward pass
+only, and its buffers are freed after their last forward use. A recursion
+can therefore run some steps without gradients and the last one with
+gradients, all in one program.
+
+## SSA Functions
+
+An SSA function (`array-morphisms-function`) is a computation compiled
+once and evaluated many times. It has named arguments and named
+outputs, and it can also return the gradients of its outputs with
+respect to some of its arguments:
+
+```scheme
+(import array-morphisms-function)
+
+(define f
+  (make-ssa-function
+   (lambda (args)                         ; alist: name -> variable
+     (let ((h (var-tanh (var-matmul (cdr (assq 'x args)) (cdr (assq 'w args))))))
+       `((loss . ,(var-mean (var* h h)))
+         (h . ,(var-stop-gradient h)))))
+   wrt: '(w) loss: 'loss))
+
+(let-values (((outputs grads) (ssa-function-call f `((x . ,x) (w . ,w)))))
+  ;; outputs: ((loss . array) (h . array)); grads: ((w . array))
+  ...)
+```
+
+- **Specializations.** The first call with given argument shapes and
+  dtypes builds the expression, compiles it and traces its buffer use.
+  Later calls with the same shapes replay the compiled plan. Other shapes
+  compile another specialization. `max-specializations:` bounds how many
+  are kept; the least recently used one is dropped first.
+- **Arguments.** Every call binds every argument to an array. Parameters
+  are arguments like any other, so the same function runs with other
+  weights, such as an averaged copy, without compiling again. An argument
+  is used in place when it is row-major and not a buffer of a context;
+  otherwise it is copied first. This includes an output of an earlier call
+  passed back as an argument.
+- **Gradients.** `wrt:` names the arguments to differentiate, or is a
+  predicate on names. The gradients are those of the scalar output named
+  by `loss:`, plus, for each output named in `cotangents:` (or every output,
+  with `cotangents: 'all`), the vector-Jacobian product with the array the
+  call gives for it in its own `cotangents:`.
+- **Outputs** live in the specialization's buffers until its next call.
+  `copy?: #t` returns copies, and `into:` writes chosen outputs into given
+  vectors.
+- **Contexts.** Each specialization owns its context. With `context: ctx`
+  the function runs in `ctx` instead and has one specialization.
+- **Tracing on the arguments.** With `trace-with-arguments?: #t`, the
+  expression is built on the first call's argument arrays. The build
+  procedure may then reach an argument through its own closure, as a layer
+  that holds its weights does.
+
+`ssa-function-stats` reports, for each specialization, its compile and
+trace times, its call count, its replay plan, the arguments it
+differentiates and the arguments its program does not read.
+nanograd's `make-am-function` wraps SSA functions for tensors and
+variable trees.
+
 ## Segmented Operations
 
 Between the SSA program and its replay plan, element-wise bindings are
@@ -953,6 +1025,7 @@ Key modules:
 - `array-morphisms-grad` - Reverse-mode automatic differentiation over morphisms
 - `array-morphisms-grad-check` - Numerical gradient checking
 - `array-morphisms-ssa` - SSA compilation of training graphs, VJP and replay
+- `array-morphisms-function` - Compiled functions with named arguments, outputs and gradients
 
 ## License
 

@@ -74,6 +74,7 @@
    var-sum
    var-mean
    var-reshape
+   var-stop-gradient
    var-transpose
    var-matmul
    var-lift
@@ -639,6 +640,13 @@
 ;;;; No realization occurs in the backward pass. Gradient morphisms
 ;;;; are views backed by the same index-function machinery.
 ;;;; ============================================================
+
+(define (var-stop-gradient v)
+  "The values of v, through which no gradient flows: a variable that does
+   not require grad, over (morph-stop-gradient (var-value v)).  backward!
+   stops at it because it has no parents, and ssa-vjp stops at the
+   stop-gradient view in the morphism graph."
+  (make-var (morph-stop-gradient (var-value v)) #f))
 
 (define (var-reshape v new-shape)
   "Gradient-tracking reshape.

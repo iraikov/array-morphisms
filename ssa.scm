@@ -45,7 +45,15 @@
    ;; Compilation
    morphism-to-ssa
    ssa-constant-id
+   ssa-value-of
    ssa-loss-binding-val
+   stop-gradient-binding?
+
+   ;; Concrete-array helpers
+   concrete-row-major?
+   concrete-alloc-id
+   copy-concrete-array
+   copy-concrete-array-into
 
    ;; VJP
    ssa-vjp
@@ -1457,7 +1465,10 @@
 
 (define (morphism-to-ssa loss-mv)
   "Compile the morph-variable graph rooted at loss-mv into an SSA program.
-   Returns an ssa-program with outputs = (list loss-binding-val) and n-params = 0."
+   Returns an ssa-program with outputs = (list loss-binding-val) and n-params = 0.
+   loss-mv may also be a list of morph-variables: the program then has one
+   output per variable, in that order, and values they share are computed
+   once."
   (let* ((constants   (make-hash-table))  ; cid-symbol -> concrete-array
          (visited-eb  (make-env-builder)) ; stable-id (symbol) -> ssa-value
          (bindings-stack (make-stack)))   ; bindings, newest first (reverse topo order)
@@ -1517,10 +1528,10 @@
                 (env-builder-extend! visited-eb (morph-stable-id m) v)
                 v)))))
 
-    (let* ((loss-m   (am:var-value loss-mv))
-           (loss-val (visit loss-m)))
+    (let ((root-vals (map (lambda (v) (visit (am:var-value v)))
+                          (if (list? loss-mv) loss-mv (list loss-mv)))))
       (make-ssa-program constants (env-builder-env visited-eb)
-                        (reverse (stack->list bindings-stack)) (list loss-val) 0 #f #f #f))))
+                        (reverse (stack->list bindings-stack)) root-vals 0 #f #f #f))))
 
 
 ;;; ============================================================
@@ -1531,6 +1542,11 @@
   "Return (const-ref cid) for morphism m if it is a constant in prog, else #f."
   (let ((v (morph-env-lookup (ssa-program-morph-to-val prog) (morph-stable-id m))))
     (and v (ssa-const-ref? v) v)))
+
+(define (ssa-value-of prog m)
+  "Return the ssa-value (a constant or a binding) of morphism m in prog,
+   or #f when prog does not compute m."
+  (morph-env-lookup (ssa-program-morph-to-val prog) (morph-stable-id m)))
 
 (define (ssa-loss-binding-val prog)
   "Return the ssa-value for the loss node (first output)."
@@ -1546,11 +1562,25 @@
 ;;;   (loss-binding-val . param-grad-binding-vals)
 ;;; ============================================================
 
-(define (ssa-vjp fwd-prog param-const-vals loss-binding-val)
+;; True for the binding of a stop-gradient view (see morph-stop-gradient).
+(define (stop-gradient-binding? b)
+  (and (eq? (ssa-binding-op b) 'reshape)
+       (let ((e (assq 'stop-gradient (ssa-binding-meta b)))) (and e (cdr e) #t))))
+
+(define (ssa-vjp fwd-prog param-const-vals loss-binding-val
+                 #!key (extra-outputs '()) (seeds '()))
   "Compute symbolic VJP of fwd-prog with respect to params.
    param-const-vals: list of (const-ref cid) ssa-values for trainable params.
-   loss-binding-val: (binding-ref bid) ssa-value for the loss node.
-   Returns extended ssa-program.  fwd-prog must not contain fused
+   loss-binding-val: (binding-ref bid) ssa-value for the loss node, or #f
+     when the gradients come from seeds only.
+   extra-outputs: ssa-values of fwd-prog kept as outputs after the gradients.
+   seeds: list of (value . (const-ref cid)) pairs: the gradient of the
+     output value is seeded with the constant cid, which the caller has
+     put into the constants of fwd-prog and may replace before each run.
+     The gradients are then those of the loss (seeded with ones) plus the
+     vector-Jacobian products sum_k <seed_k, d value_k / d param>.
+   Returns extended ssa-program, whose outputs are the loss (when given),
+   one gradient per parameter in order, then the extra outputs.  fwd-prog must not contain fused
    bindings, which have no derivative rule: a forward program realized
    through a context is fused at its first trace, so differentiate it
    before realizing it, or build it again with morphism-to-ssa."
@@ -1570,7 +1600,10 @@
          ;; Set of trainable param cid-symbols for fast membership test
          (param-cid-eb  (make-env-builder))
          ;; Loss shape/dtype
-         (loss-bid-sym  (ssa-value-id loss-binding-val)))
+         (loss-bid-sym  (and loss-binding-val (ssa-value-id loss-binding-val))))
+
+    (unless (or loss-binding-val (pair? seeds))
+      (error "ssa-vjp: a loss or seeds are needed"))
 
     ;; Index forward binding shapes and dtypes
     (for-each (lambda (b)
@@ -1617,7 +1650,8 @@
         (binding-ref (bid) (and (env-builder-lookup param-dependent-eb bid) #t))
         (const-ref (cid) (and (env-builder-lookup param-cid-eb cid) #t))))
     (for-each (lambda (b)
-                (when (any param-dependent? (ssa-binding-inputs b))
+                (when (and (not (stop-gradient-binding? b))
+                           (any param-dependent? (ssa-binding-inputs b)))
                   (env-builder-extend! param-dependent-eb (ssa-binding-name b) #t)))
               fwd-bindings)
 
@@ -1823,7 +1857,11 @@
           ((const) (emit-const! (car args) (cadr args) dtype))
           (else (error "ssa-scan-ops: unknown operation" name)))))
 
+    ;; Seeds given by the caller
+    (for-each (lambda (s) (accumulate-input-adjoint! (car s) (cdr s))) seeds)
+
     ;; Seed: dL/dL = ones-like(loss) stored as a constant
+    (when loss-bid-sym
     (let* ((loss-bid    (find-fwd-binding fwd-bindings loss-bid-sym))
            (loss-shape  (ssa-binding-shape loss-bid))
            (loss-dtype  (ssa-binding-dtype loss-bid))
@@ -1837,7 +1875,7 @@
            (_ (hash-table-set! (ssa-program-constants fwd-prog) seed-cid seed-const))
            (_ (env-builder-extend! binding-sd-eb seed-cid (cons loss-shape loss-dtype)))
            (seed-val    (const-ref seed-cid)))
-      (env-builder-extend! adjoint-eb loss-bid-sym seed-val))
+      (accumulate-adjoint! loss-bid-sym seed-val loss-shape loss-dtype)))
 
     ;; Backward sweep: iterate bindings in reverse order
     (for-each
@@ -2125,6 +2163,10 @@
                                         (list (cons 'perm inv-perm)))))
                   (accumulate-input-adjoint! x-val dx)))
 
+                ;; stop-gradient(x) -- no gradient reaches x
+                ((and (eq? op 'reshape) (stop-gradient-binding? b))
+                 (void))
+
                 ;; reshape(x) -- dx = reshape(g, original-shape)
                 ((eq? op 'reshape)
                  (let* ((x-val   (list-ref inputs 0))
@@ -2349,22 +2391,24 @@
     ;; allocation is recorded.  input-ids includes loss.alloc-id, which forces
     ;; compute-last-uses! to extend loss's lifetime to this final step, preventing
     ;; any backward binding from aliasing its buffer.
-    (let* ((loss-bid-b  (find-fwd-binding fwd-bindings loss-bid-sym))
-           (loss-shape  (ssa-binding-shape loss-bid-b))
-           (loss-dtype  (ssa-binding-dtype loss-bid-b))
-           ;; Zero constant with same shape as loss (alloc-id=-1, not context-tracked)
-           (zero-data   (allocate-typed-vector loss-dtype (shape-size loss-shape)))
-           (_ (let loop ((i 0) (n (shape-size loss-shape)))
-                (when (< i n)
-                  (typed-vector-set! zero-data loss-dtype i 0.0)
-                  (loop (+ i 1) n))))
-           (zero-const  (make-morphism zero-data (vector->list loss-shape) loss-dtype))
-           (zero-cid    (gensym 'cid-))
-           (_ (hash-table-set! (ssa-program-constants fwd-prog) zero-cid zero-const))
-           (_ (env-builder-extend! binding-sd-eb zero-cid (cons loss-shape loss-dtype)))
-           (zero-val    (const-ref zero-cid))
-           (loss-out-val (emit! 'add (list loss-binding-val zero-val) loss-shape loss-dtype
-                                      `((combiner . ,+))))
+    (let* ((loss-out-val
+            (and loss-bid-sym
+                 (let* ((loss-bid-b  (find-fwd-binding fwd-bindings loss-bid-sym))
+                        (loss-shape  (ssa-binding-shape loss-bid-b))
+                        (loss-dtype  (ssa-binding-dtype loss-bid-b))
+                        ;; Zero constant with same shape as loss (alloc-id=-1, not context-tracked)
+                        (zero-data   (allocate-typed-vector loss-dtype (shape-size loss-shape)))
+                        (_ (let loop ((i 0) (n (shape-size loss-shape)))
+                             (when (< i n)
+                               (typed-vector-set! zero-data loss-dtype i 0.0)
+                               (loop (+ i 1) n))))
+                        (zero-const  (make-morphism zero-data (vector->list loss-shape) loss-dtype))
+                        (zero-cid    (gensym 'cid-))
+                        (_ (hash-table-set! (ssa-program-constants fwd-prog) zero-cid zero-const))
+                        (_ (env-builder-extend! binding-sd-eb zero-cid (cons loss-shape loss-dtype)))
+                        (zero-val    (const-ref zero-cid)))
+                   (emit! 'add (list loss-binding-val zero-val) loss-shape loss-dtype
+                          `((combiner . ,+))))))
            ;; Collect param grad outputs in order of param-const-vals, one per
            ;; parameter.  A gradient computed in another dtype than its
            ;; parameter's (as when an f32 parameter meets f64 values) is cast
@@ -2396,7 +2440,13 @@
                                              (combiner . ,(cast-combiner p-dtype)))))
                                    (else g))))
                          param-const-vals))
-           (all-outputs  (cons loss-out-val grad-vals))
+           ;; The outputs: the loss when there is one, the gradients, then
+           ;; the extra outputs.  Extra outputs are forward values; the
+           ;; context pins every output's buffer, so no backward binding
+           ;; reuses it.
+           (all-outputs  (append (if loss-out-val (list loss-out-val) '())
+                                 grad-vals
+                                 extra-outputs))
            (all-bindings (append fwd-bindings (reverse (stack->list bwd-bindings-stack)))))
       ;; Fuse the joint forward+backward program.  Fusion crosses the AD
       ;; boundary: backward element-wise bindings are fused under the same
@@ -2511,7 +2561,9 @@
        (let ((perm (cdr (assq 'perm meta))))
          (morph-transpose (car inputs) perm)))
       ((eq? op 'reshape)
-       (morph-reshape (car inputs) shp))
+       (if (let ((e (assq 'stop-gradient meta))) (and e (cdr e)))
+           (morph-stop-gradient (car inputs))
+           (morph-reshape (car inputs) shp)))
       ((eq? op 'slice)
        (morph-slice (car inputs) (cdr (assq 'start meta)) (cdr (assq 'end meta))
                     (cdr (assq 'step meta))))
