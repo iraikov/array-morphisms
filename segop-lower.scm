@@ -1288,6 +1288,8 @@
 ;;;   reduce-by-index         any other layout and the ops +, *, max and
 ;;;                           min, in the strided loop, in row-major order
 ;;;
+;;; All four belong to the scheme backend, tried in the order above, so a
+;;; code generator placed before it takes every form it can generate.
 ;;; Segops with other forms of indirect maps run in the interpreter.
 
 (define (gather-input-operand tr ref m)
@@ -1358,49 +1360,6 @@
         ((and (integer? v) (exact? v)) v)
         ((and (flonum? v) (integer? v)) (inexact->exact v))
         (else (error "gather: an index is not an integer" v))))
-
-;; The parts of the operand o read through an indirect map with exactly one
-;; (in 1) entry and affine others, over a space of rank rank: a vector
-;; #(base coefs stride extent miss fill), where base + coefs . i is the
-;; position of the affine part at point i, stride the operand stride of the
-;; indexed axis and extent its length; or #f for any other map.  The guard
-;; must be absent or the range check of (in 1) against the extent.
-(define (indirect-operand-parts o rank)
-  (let* ((m       (segop-operand-map o))
-         (exprs   (index-map-exprs m))
-         (strides (segop-operand-strides o))
-         (shape   (segop-operand-shape o))
-         (coefs   (make-vector rank 0)))
-    (and exprs
-         (let loop ((d 0) (base (segop-operand-offset o)) (ax #f))
-           (if (= d (vector-length exprs))
-               (and ax
-                    (let ((guard (index-map-guard m))
-                          (extent (vector-ref shape ax)))
-                      (and (or (not guard) (equal? guard `(((in 1) 0 ,extent))))
-                           (vector base coefs (vector-ref strides ax) extent
-                                   (if guard (index-map-miss m) 'error) (index-map-fill m)))))
-               (let ((e (vector-ref exprs d)) (s (vector-ref strides d)))
-                 (cond ((equal? e '(in 1))
-                        (and (not ax) (loop (+ d 1) base d)))
-                       ((index-expr-affine e)
-                        => (lambda (a)
-                             (and (every (lambda (t) (< (car t) rank)) (cdr a))
-                                  (begin
-                                    (for-each (lambda (t)
-                                                (vector-set! coefs (car t)
-                                                             (+ (vector-ref coefs (car t)) (* s (cdr t)))))
-                                              (cdr a))
-                                    (loop (+ d 1) (+ base (* s (car a))) ax)))))
-                       (else #f))))))))
-
-;; The index operand of a gather or reduction by index: input 1, read
-;; through an unguarded affine map of an index dtype.
-(define (plain-index-operand? o rank)
-  (and (memq (segop-operand-dtype o) '(s32 s64 f32 f64))
-       (not (index-map-guard (segop-operand-map o)))
-       (segop-operand-linear o rank)
-       #t))
 
 ;; The row length L of a source or destination whose indexed axis is its
 ;; axis 0 and whose other axes are contiguous rows read at the last
@@ -1491,17 +1450,17 @@
       (let ((rank (vector-length space)))
         (if (and (= (length ins) 2) (= (length outs) 1) (equal? bodies '((in 0)))
                  (index-map-indirect? (segop-operand-map (car ins)))
-                 (plain-index-operand? (cadr ins) rank)
+                 (segop-operand-plain-index? (cadr ins) rank)
                  (segop-operand-linear (car outs) rank)
                  (strided-store (segop-operand-dtype (car outs))))
-            (let ((parts (indirect-operand-parts (car ins) rank)))
+            (let ((parts (segop-operand-indirect-parts (car ins) rank)))
               (if parts
                   (values parts (car ins) (cadr ins) (car outs))
                   (values #f #f #f #f)))
             (values #f #f #f #f))))
     (else (values #f #f #f #f))))
 
-(define (registry-gather-rows-select sg)
+(define (gather-rows-select sg)
   (let-values (((parts src idx out) (gather-segop-parts sg)))
     (and parts
          (let* ((space (segop-space sg))
@@ -1537,11 +1496,11 @@
                        (equal? (rbi-result-body res) '(in 0))
                        (eq? (combine-spec-acc-dtype spec) ddt)
                        (strided-store ddt)
-                       (plain-index-operand? (cadr ins) rank)
+                       (segop-operand-plain-index? (cadr ins) rank)
                        (not (index-map-indirect? (segop-operand-map (car ins))))
                        (segop-operand-linear (car ins) rank)
                        (segop-operand-linear init (vector-length (segop-operand-shape dest))))
-                  (let ((parts (indirect-operand-parts dest rank)))
+                  (let ((parts (segop-operand-indirect-parts dest rank)))
                     (if parts
                         (values parts (car ins) (cadr ins) dest init (combine-spec-op spec))
                         (none)))
@@ -1650,7 +1609,7 @@
                    (skip? #f)
                    (else (error 'reduce-by-index "index out of range" j extent))))))))))
 
-(define (registry-reduce-by-index-rows-select sg)
+(define (reduce-by-index-rows-select sg)
   (let-values (((parts vals idx dest init op) (rbi-segop-parts sg)))
     (and parts
          (eq? op 'add)
@@ -2760,9 +2719,7 @@
 ;;; ------------------------------------------------------------
 
 (define (registry-select sg)
-  (or (registry-gather-rows-select sg)
-      (registry-reduce-by-index-rows-select sg)
-      (registry-gemm-select sg)
+  (or (registry-gemm-select sg)
       (batched-gemm-select sg)
       (conv-select sg)
       (registry-fused-select sg)
@@ -2773,7 +2730,9 @@
       (registry-scan-select sg)))
 
 (define (scheme-select sg)
-  (or (gather-select sg)
+  (or (gather-rows-select sg)
+      (reduce-by-index-rows-select sg)
+      (gather-select sg)
       (reduce-by-index-select sg)
       (scheme-gemm-select sg)
       (batched-gemm-select sg)

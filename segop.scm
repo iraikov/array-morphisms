@@ -114,6 +114,8 @@
    segop-operand-slot segop-operand-dtype segop-operand-shape
    segop-operand-strides segop-operand-offset segop-operand-map
    segop-operand-linear
+   segop-operand-indirect-parts
+   segop-operand-plain-index?
 
    ;; Scalar expressions
    scalar-expr-valid?
@@ -676,6 +678,55 @@
      o (index-map->linear (segop-operand-map o) (segop-operand-strides o)
                           (segop-operand-offset o) space-rank)))
   (segop-operand-linear-cache o))
+
+;; The parts of operand o read through an indirect map with exactly one
+;; (in 1) entry and affine others, over a space of rank rank.
+(define (segop-operand-indirect-parts o rank)
+  "The parts of operand o when its map has exactly one entry (in 1), its
+   other entries are affine in the dimensions of a space of rank rank, and
+   its guard is absent or the range check of (in 1) against the extent of
+   that axis.  The parts are a vector #(base coefs stride extent miss fill):
+   the element read at point i and index value j is at
+   base + coefs . i + stride * j, extent is the length of the indexed axis,
+   miss is the map's miss mode (error when there is no guard) and fill its
+   fill.  Returns #f for any other map."
+  (let* ((m       (segop-operand-map o))
+         (exprs   (index-map-exprs m))
+         (strides (segop-operand-strides o))
+         (shape   (segop-operand-shape o))
+         (coefs   (make-vector rank 0)))
+    (and exprs
+         (let loop ((d 0) (base (segop-operand-offset o)) (ax #f))
+           (if (= d (vector-length exprs))
+               (and ax
+                    (let ((guard (index-map-guard m))
+                          (extent (vector-ref shape ax)))
+                      (and (or (not guard) (equal? guard `(((in 1) 0 ,extent))))
+                           (vector base coefs (vector-ref strides ax) extent
+                                   (if guard (index-map-miss m) 'error) (index-map-fill m)))))
+               (let ((e (vector-ref exprs d)) (s (vector-ref strides d)))
+                 (cond ((equal? e '(in 1))
+                        (and (not ax) (loop (+ d 1) base d)))
+                       ((index-expr-affine e)
+                        => (lambda (a)
+                             (and (every (lambda (t) (< (car t) rank)) (cdr a))
+                                  (begin
+                                    (for-each (lambda (t)
+                                                (vector-set! coefs (car t)
+                                                             (+ (vector-ref coefs (car t)) (* s (cdr t)))))
+                                              (cdr a))
+                                    (loop (+ d 1) (+ base (* s (car a))) ax)))))
+                       (else #f))))))))
+
+(define (segop-operand-plain-index? o rank)
+  "True when operand o can hold the indices of a gather or reduction by
+   index over a space of rank rank: its dtype is s32, s64, f32 or f64 and it
+   is read through an unguarded affine map."
+  (and (memq (segop-operand-dtype o) '(s32 s64 f32 f64))
+       (not (index-map-guard (segop-operand-map o)))
+       (segop-operand-linear o rank)
+       #t))
+
 
 
 ;;;; ============================================================

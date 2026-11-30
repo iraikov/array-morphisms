@@ -750,8 +750,11 @@ each segop instruction by its pattern:
 - `segop/strided-copy` for materialized views, `segop/host-index-fn` for index
   functions run on the host, and `segop/interpreted`;
 - generated kernels, with the code generator of `array-morphisms-crunch`:
-  `segop/codegen-map`, `segop/codegen-red`, `segop/codegen-epilogue` and
-  `segop/codegen-scan`.
+  `segop/codegen-map`, `segop/codegen-red`, `segop/codegen-epilogue`,
+  `segop/codegen-scan`, `segop/codegen-gather` and
+  `segop/codegen-reduce-by-index` (gathers and reductions by index; the
+  rows kernels and the strided loops then run only without the code
+  generator).
 
 `replay-plan-stats` also reports `conv-scratch-bytes`, the size of the
 image-column buffers that the plan's convolutions share.
@@ -923,7 +926,11 @@ Reductions with `*`, `max` or `min` have no gradient.
 
 In a replay plan the indices are read from their buffer at every run, so
 an SSA function whose indices are an argument uses the indices of each
-call. Gathers and reductions by index are fusion barriers. `morph-lift`
+call. With the code generator of `array-morphisms-crunch` registered,
+gathers and reductions by index run as generated kernels, with the same
+results; the rows kernels and the strided loops belong to the Scheme
+backend. Gathers and reductions by
+index are fusion barriers. `morph-lift`
 lifts them: indices with a frame into a shared table give one gather,
 and other framed operands become more batch axes.
 
