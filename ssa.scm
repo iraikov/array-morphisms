@@ -101,6 +101,7 @@
   (import scheme (chicken base) (chicken time) (chicken format)
           (only (chicken fixnum) fx+ fx- fx* fx= fx< fx>=)
           (only (chicken flonum) fp+ fp- fp* fp/ fp= fpexpt)
+          (only (chicken memory) move-memory!)
           (only (scheme time) current-jiffy jiffies-per-second)
           (only (scheme base) make-parameter)
           (only srfi-1 iota fold filter map for-each append-map filter-map every any
@@ -436,7 +437,8 @@
 ;; scan carries a value from one position to the next.
 (define fusion-barrier-ops
   '(matmul batch-matmul reshape transpose broadcast-expand slice
-    im2col col2im conv2d-fwd conv2d-bwd-data conv2d-bwd-weights attention scan))
+    im2col col2im conv2d-fwd conv2d-bwd-data conv2d-bwd-weights attention scan
+    gather gather-along reduce-by-index reduce-by-index-along))
 
 ;; The largest number of nodes in a fused body, and of its inputs.
 (define fusion-max-body-size 64)
@@ -1678,7 +1680,8 @@
           (fold promote-types (car in-dtypes) (cdr in-dtypes)))
          ((and (pair? op) (eq? (car op) 'reduce))
           (infer-reduction-dtype (cadr op) (car in-dtypes)))
-         ((memq op '(reshape transpose slice pad col2im map relu-deriv sigmoid-deriv tanh-deriv scan))
+         ((memq op '(reshape transpose slice pad col2im map relu-deriv sigmoid-deriv tanh-deriv scan
+                     gather gather-along reduce-by-index reduce-by-index-along))
           (car in-dtypes))
          ((memq op '(gt lt ge le eq)) 'f64)
          ((memq op '(negate abs floor ceiling sqrt exp log sin cos tan relu sigmoid tanh))
@@ -2361,6 +2364,49 @@
                             (error "ssa-vjp: a scan with a combine expression has no gradient, and this one depends on a trainable parameter"
                                    (get 'scan-op) bid-sym))))))
 
+               ;; gather(x, indices) -- dx is the reduction by index with +
+               ;; of g into zeros of x's shape, along the same axis; the
+               ;; positions a gather in mode fill filled get nothing.
+               ;; Indices get no gradient.
+               ((memq op '(gather gather-along))
+                (let ((x-val (list-ref inputs 0))
+                      (get   (lambda (k) (cdr (assq k meta)))))
+                  (when (param-dependent? x-val)
+                    (let* ((x-shape (val-shape x-val))
+                           (zeros   (emit-const! 0.0 x-shape (val-dtype g-val))))
+                      (accumulate-input-adjoint!
+                       x-val
+                       (emit! (if (eq? op 'gather) 'reduce-by-index 'reduce-by-index-along)
+                              (list zeros (list-ref inputs 1) g-val) x-shape dtype
+                              `((op . +) (axis . ,(get 'axis)) (batch-dims . ,(get 'batch-dims))
+                                (mode . ,(if (eq? (get 'mode) 'fill) 'skip 'error))
+                                (order . sequential))))))))
+
+               ;; reduce-by-index(dest, indices, values) with + -- ddest is g
+               ;; and dvalues the gather of g by indices (0 where the
+               ;; reduction skipped a value).  *, max and min have no rule;
+               ;; such a reduction whose dest or values depend on a trainable
+               ;; parameter is an error.
+               ((memq op '(reduce-by-index reduce-by-index-along))
+                (let ((d-val (list-ref inputs 0))
+                      (v-val (list-ref inputs 2))
+                      (get   (lambda (k) (cdr (assq k meta)))))
+                  (if (eq? (get 'op) '+)
+                      (begin
+                        (when (param-dependent? d-val)
+                          (accumulate-input-adjoint! d-val g-val))
+                        (when (param-dependent? v-val)
+                          (accumulate-input-adjoint!
+                           v-val
+                           (emit! (if (eq? op 'reduce-by-index) 'gather 'gather-along)
+                                  (list g-val (list-ref inputs 1)) (val-shape v-val) dtype
+                                  `((axis . ,(get 'axis)) (batch-dims . ,(get 'batch-dims))
+                                    (mode . ,(if (eq? (get 'mode) 'skip) 'fill 'error))
+                                    (fill . 0.0))))))
+                      (when (or (param-dependent? d-val) (param-dependent? v-val))
+                        (error "ssa-vjp: a reduction by index with *, max or min has no gradient, and its operands depend on a trainable parameter"
+                               (get 'op) bid-sym)))))
+
                ;; map(x, fn) -- a user procedure has no derivative.  A map whose
                ;; input does not depend on a trainable parameter passes no
                ;; gradient on and needs none; otherwise the gradient cannot be
@@ -2574,6 +2620,21 @@
       ((eq? op 'pad)
        (morph-pad (car inputs) (cdr (assq 'padding meta)) (cdr (assq 'mode meta))
                   (cdr (assq 'value meta))))
+      ((memq op '(gather gather-along))
+       (let ((get (lambda (k) (cdr (assq k meta)))))
+         (if (eq? op 'gather)
+             (morph-gather (car inputs) (cadr inputs) axis: (get 'axis) batch-dims: (get 'batch-dims)
+                           mode: (get 'mode) fill: (get 'fill))
+             (morph-gather-along (car inputs) (cadr inputs) (get 'axis)
+                                 mode: (get 'mode) fill: (get 'fill)))))
+      ((memq op '(reduce-by-index reduce-by-index-along))
+       (let ((get (lambda (k) (cdr (assq k meta)))))
+         (if (eq? op 'reduce-by-index)
+             (morph-reduce-by-index (get 'op) (car inputs) (cadr inputs) (caddr inputs)
+                                    axis: (get 'axis) batch-dims: (get 'batch-dims)
+                                    mode: (get 'mode) order: (get 'order))
+             (morph-reduce-by-index-along (get 'op) (car inputs) (cadr inputs) (caddr inputs)
+                                          (get 'axis) mode: (get 'mode) order: (get 'order)))))
       ((eq? op 'add)    (morph+ (car inputs) (cadr inputs)))
       ((eq? op 'sub)    (morph- (car inputs) (cadr inputs)))
       ((eq? op 'mul)    (morph* (car inputs) (cadr inputs)))
@@ -3056,6 +3117,16 @@
        (compile-scan-segop meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
                            pool-idx shape strides dtype))
 
+      ;; Gathers and reductions by index: a seg-map reading through an
+      ;; indirect map, and a seg-reduce-by-index (see Gathers and reductions
+      ;; by index in segop-lower.scm).
+      ((memq op '(gather gather-along))
+       (compile-gather-segop op meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
+                             pool-idx shape strides dtype))
+      ((memq op '(reduce-by-index reduce-by-index-along))
+       (compile-reduce-by-index-segop op meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
+                                      pool-idx shape strides dtype))
+
       ((eq? op 'matmul)
        (or (compile-matmul-segop (trace-arr-of (car  (ssa-binding-inputs b)))
                                  (trace-arr-of (cadr (ssa-binding-inputs b)))
@@ -3479,7 +3550,8 @@
     "Return alist with:
        (counts . alist-of-tag.count)
        (ri-index-shapes . list-of-(i . shape-vector)), the positions of the
-          segops executed by the generic strided loops, gathers, host index
+          segops executed by the generic strided loops, strided copies,
+          gathers and reductions by index in the strided loop, host index
           functions and the interpreter
        (ri-reduce-specs . list-of-(i axes keepdims? shape)), the reductions
        (conv-scratch-bytes . n), the size of the image-column buffers the
@@ -3498,7 +3570,8 @@
                      (tag (cases replay-instruction instr
                             (ri-view             (_ _)                   'ri-view)
                             (ri-segop            (_ shape _ dtype sg _ tag _)
-                              (when (memq tag '(segop/strided-map segop/gather
+                              (when (memq tag '(segop/strided-map segop/strided-copy
+                                                segop/gather segop/reduce-by-index
                                                 segop/host-index-fn segop/interpreted))
                                 (stack-push! index-shapes (cons i shape)))
                               (let ((r (and (eq? (segop-kind sg) 'seg-reduce) (standard-reduction sg))))

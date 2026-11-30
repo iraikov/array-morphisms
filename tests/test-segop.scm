@@ -337,7 +337,7 @@
                            (list (sg-op 'f64 #(3 2) (identity-index-map 2)))
                            '((in 0)))))
     (segop-interpret sm (list src) (list out))
-    (test "a reshape gather" '(1.0 2.0 3.0 4.0 5.0 6.0) (f64vector->list out)))
+    (test "a reshape copy" '(1.0 2.0 3.0 4.0 5.0 6.0) (f64vector->list out)))
 
   ;; An Adam-style update: inputs (p g m v), outputs (p' m' v'), with the
   ;; hyperparameters as runtime parameters #(lr beta1 beta2 eps).
@@ -1146,6 +1146,235 @@
       (and (eq? spec (template-output-combine o))
            (equal? '(sqrt (reduced)) (template-output-finalize o))
            (eq? m (template-output-map o))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;; Indirect index maps ((in k) terms) and seg-reduce-by-index
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; An index vector of the given dtype holding the integers lst.
+(define (ix-vec dtype lst)
+  (case dtype
+    ((s32) (list->s32vector lst))
+    ((s64) (list->s64vector lst))
+    ((f32) (list->f32vector (map exact->inexact lst)))
+    ((f64) (list->f64vector (map exact->inexact lst)))
+    ((u32) (list->u32vector lst))))
+
+;; The seg-map gathering rows of the [V D] table t (f64) at the positions
+;; of the index vector ids (length N), into an [N D] output: operand 0 is
+;; the table read at row (in 1), operand 1 the index vector.
+(define (ix-gather-segop V D N id-dtype #!key (row-expr '(in 1)) (miss 'error) (fill 0.0)
+                         (guard #t))
+  (make-seg-map (vector N D)
+                (list (sg-op 'f64 (vector V D)
+                             (make-index-map (vector row-expr '(dim 1))
+                                             (and guard (list (list row-expr 0 V)))
+                                             fill #f miss))
+                      (sg-op id-dtype (vector N) (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                (list (sg-op 'f64 (vector N D) (identity-index-map 2)))
+                '((in 0))))
+
+(define (ix-run-gather sg V D N ids-buf table)
+  (let ((out (make-f64vector (* N D) -1.0)))
+    (segop-interpret sg (list table ids-buf) (list out))
+    (f64vector->list out)))
+
+;; The host reference of a row gather with row index (f id).
+(define (ix-ref-gather table D ids f)
+  (apply append (map (lambda (id) (map (lambda (j) (f64vector-ref table (+ (* D (f id)) j))) (iota D)))
+                     ids)))
+
+(test-group "indirect index expressions"
+  (test-assert "(in k) is an index expression"
+    (and (index-expr? '(in 1)) (index-expr? '(+ (in 1) 3)) (index-expr? '(* 4 (in 0)))
+         (not (index-expr? '(in -1))) (not (index-expr? '(in 1 2)))))
+  (test "(in k) is evaluated through read-index" 17
+    (eval-index-expr '(+ (* 4 (in 1)) (dim 0)) #(5) (lambda (k) (if (= k 1) 3 0))))
+  (test-error "(in k) without operand values is an error" (eval-index-expr '(in 1) #(0)))
+  (test-assert "indirect expressions"
+    (and (index-expr-indirect? '(+ (dim 0) (in 2))) (not (index-expr-indirect? '(+ (dim 0) 2)))))
+  (test "(in k) adds no iteration dimensions" '(0) (index-expr-dims '(+ (dim 0) (in 1))))
+  (test "simplification leaves (in k) as it is" '(+ (in 1) 3)
+    (simplify-index-expr '(+ (in 1) 3)))
+  (let ((m (make-index-map (vector '(in 2) '(dim 1)) (list (list '(in 3) 0 4)) 0.0 #f 'error)))
+    (test-assert "an indirect map has no linear form"
+      (and (index-map-indirect? m) (not (index-map->linear m #(4 1) 0 2))))
+    (test "the index operands of a map, guard included" '(2 3) (index-map-index-operands m))
+    (test "miss is kept" 'error (index-map-miss m))
+    (test "composition keeps (in k) and substitutes the dimensions" (vector '(in 2) '(dim 0))
+      (index-map-exprs (compose-index-maps m (permutation-index-map '(1 0)))))
+    (test "apply-index-map reads index operands" #(3 7)
+      (apply-index-map m #(9 7) (lambda (k) (if (= k 2) 3 1)))))
+  (test "a map made with four arguments fills on a miss" 'fill
+    (index-map-miss (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+  (test-error "an unknown miss handling is an error"
+    (make-index-map (vector '(dim 0)) #f 0.0 #f 'clamp))
+  (test-error "maps with different miss handling do not compose"
+    (compose-index-maps (make-index-map (vector '(dim 0)) (list '((dim 0) 0 2)) 0.0 #f 'error)
+                        (make-index-map (vector '(dim 0)) (list '((dim 0) 0 3)) 0.0 #f 'fill))))
+
+(test-group "gathers through indirect maps"
+  (let* ((V 5) (D 3) (table (sg-f64 (iota (* V D) 10)))
+         (ids '(4 0 2 2 1 0)) (N (length ids)))
+    (for-each
+     (lambda (dt)
+       (test (sprintf "row gather with ~a indices equals the host loop" dt)
+         (ix-ref-gather table D ids (lambda (i) i))
+         (ix-run-gather (ix-gather-segop V D N dt) V D N (ix-vec dt ids) table)))
+     '(s32 s64 f32 f64))
+    (test "an index plus a constant" (ix-ref-gather table D '(1 0 2) (lambda (i) (+ i 2)))
+      (ix-run-gather (ix-gather-segop V D 3 's32 row-expr: '(+ (in 1) 2)) V D 3
+                     (ix-vec 's32 '(1 0 2)) table))
+    (test "a scaled index" (ix-ref-gather table D '(0 1 2) (lambda (i) (* 2 i)))
+      (ix-run-gather (ix-gather-segop V D 3 's32 row-expr: '(* 2 (in 1))) V D 3
+                     (ix-vec 's32 '(0 1 2)) table))
+    (test "miss fill reads the fill value out of range"
+      (append (ix-ref-gather table D '(1) values) '(-7.0 -7.0 -7.0 -7.0 -7.0 -7.0))
+      (ix-run-gather (ix-gather-segop V D 3 's32 miss: 'fill fill: -7.0) V D 3
+                     (ix-vec 's32 '(1 5 -1)) table))
+    (test-error "miss error signals out of range"
+      (ix-run-gather (ix-gather-segop V D 2 's32) V D 2 (ix-vec 's32 '(1 5)) table))
+    (test-error "a negative index is out of range"
+      (ix-run-gather (ix-gather-segop V D 1 's32) V D 1 (ix-vec 's32 '(-1)) table))
+    (test-error "an unguarded indirect read out of range is an error"
+      (ix-run-gather (ix-gather-segop V D 1 's32 guard: #f) V D 1 (ix-vec 's32 '(9)) table))
+    (test-error "a float index that is not an integer is an error"
+      (ix-run-gather (ix-gather-segop V D 1 'f64) V D 1 (f64vector 1.5) table))
+    (test-error "a NaN index is an error"
+      (ix-run-gather (ix-gather-segop V D 1 'f32) V D 1 (f32vector +nan.0) table))
+    (test "an empty index vector gives an empty output" '()
+      (ix-run-gather (ix-gather-segop V D 0 's32) V D 0 (ix-vec 's32 '()) table))))
+
+(test-group "indirect map construction checks"
+  (let ((idx-op (lambda (dt map) (sg-op dt #(3) map)))
+        (row (lambda (e) (make-index-map (vector e '(dim 1)) #f 0.0 #f)))
+        (out (sg-op 'f64 #(3 2) (identity-index-map 2))))
+    (test-error "an index operand of dtype u32"
+      (make-seg-map #(3 2) (list (sg-op 'f64 #(4 2) (row '(in 1)))
+                                 (idx-op 'u32 (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                    (list out) '((in 0))))
+    (test-error "an index operand read through an indirect map"
+      (make-seg-map #(3 2) (list (sg-op 'f64 #(4 2) (row '(in 1)))
+                                 (idx-op 's32 (make-index-map (vector '(in 2)) #f 0.0 #f))
+                                 (idx-op 's32 (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                    (list out) '((in 0))))
+    (test-error "an (in k) term naming a missing input"
+      (make-seg-map #(3 2) (list (sg-op 'f64 #(4 2) (row '(in 3))))
+                    (list out) '((in 0))))
+    (test-error "a body reading an index operand"
+      (make-seg-map #(3 2) (list (sg-op 'f64 #(4 2) (row '(in 1)))
+                                 (idx-op 's32 (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                    (list out) '((+ (in 0) (in 1)))))
+    (test-error "skip on an input map"
+      (make-seg-map #(3 2) (list (sg-op 'f64 #(4 2) (make-index-map (vector '(in 1) '(dim 1))
+                                                                    (list '((in 1) 0 4)) 0.0 #f 'skip))
+                                 (idx-op 's32 (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                    (list out) '((in 0))))
+    (test-error "an indirect output map of a seg-map"
+      (make-seg-map #(3 2) (list (idx-op 's32 (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+                    (list (sg-op 'f64 #(4 2) (row '(in 0)))) '(1.0)))))
+
+;; A seg-reduce-by-index adding the rows of the [N D] values (f64, or the
+;; dtype vdt) into rows (in 1) of a [V D] destination of dtype ddt, starting
+;; from an init operand when init? is true.
+(define (ix-rbi-segop V D N #!key (op 'add) (ddt 'f64) (vdt 'f64) (adt ddt) (miss 'error)
+                      (init? #t) (order 'sequential) (neutral 0.0))
+  (make-seg-reduce-by-index
+   (vector N D)
+   (list (sg-op vdt (vector N D) (identity-index-map 2))
+         (sg-op 's32 (vector N) (make-index-map (vector '(dim 0)) #f 0.0 #f)))
+   (list (make-rbi-result
+          (sg-op ddt (vector V D) (make-index-map (vector '(in 1) '(dim 1))
+                                                  (list (list '(in 1) 0 V)) 0.0 #f miss))
+          (and init? (sg-op ddt (vector V D) (identity-index-map 2)))
+          '(in 0)
+          (make-combine-spec op neutral adt order)))))
+
+(define (ix-run-rbi sg ddt V D vals ids #!optional init)
+  (let ((out (case ddt ((f32) (make-f32vector (* V D) -1.0))
+                       ((s32) (make-s32vector (* V D) -1))
+                       (else (make-f64vector (* V D) -1.0)))))
+    (segop-interpret sg (append (list vals (ix-vec 's32 ids)) (if init (list init) '()))
+                     (list out))
+    (sg-vec->list out)))
+
+;; The host reference: rows of vals combined with f into rows ids of init.
+(define (ix-ref-rbi f init D vals ids #!optional (V #f))
+  (let ((acc (list->vector init)))
+    (for-each (lambda (id r)
+                (when (and (<= 0 id) (or (not V) (< id V)))
+                  (do ((j 0 (+ j 1))) ((= j D))
+                    (vector-set! acc (+ (* id D) j)
+                                 (f (vector-ref acc (+ (* id D) j)) (list-ref vals (+ (* r D) j)))))))
+              ids (iota (length ids)))
+    (vector->list acc)))
+
+(test-group "seg-reduce-by-index interpretation"
+  (let* ((V 4) (D 2) (ids '(1 3 1 0 1)) (N (length ids))
+         (vals (map (lambda (i) (* 0.5 (+ i 1))) (iota (* N D))))
+         (init (map (lambda (i) (* 10.0 (exact->inexact i))) (iota (* V D)))))
+    (test "add with duplicates and init equals the host loop"
+      (ix-ref-rbi + init D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N) 'f64 V D (sg-f64 vals) ids (sg-f64 init)))
+    (test "without init the destination starts at the neutral element"
+      (ix-ref-rbi + (make-list (* V D) 0.0) D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N init?: #f) 'f64 V D (sg-f64 vals) ids))
+    (test "mul" (ix-ref-rbi * init D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N op: 'mul neutral: 1.0) 'f64 V D (sg-f64 vals) ids (sg-f64 init)))
+    (test "max" (ix-ref-rbi max init D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N op: 'max neutral: -inf.0) 'f64 V D (sg-f64 vals) ids (sg-f64 init)))
+    (test "min" (ix-ref-rbi min init D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N op: 'min neutral: +inf.0) 'f64 V D (sg-f64 vals) ids (sg-f64 init)))
+    (test "the unspecified order runs as the sequential one"
+      (ix-ref-rbi + init D vals ids)
+      (ix-run-rbi (ix-rbi-segop V D N order: 'unspecified) 'f64 V D (sg-f64 vals) ids (sg-f64 init)))
+    (test "miss skip drops the points out of range"
+      (ix-ref-rbi + init D vals '(1 4 -1 0 1) V)
+      (ix-run-rbi (ix-rbi-segop V D N miss: 'skip) 'f64 V D (sg-f64 vals) '(1 4 -1 0 1) (sg-f64 init)))
+    (test-error "miss error signals out of range"
+      (ix-run-rbi (ix-rbi-segop V D N) 'f64 V D (sg-f64 vals) '(1 4 0 0 1) (sg-f64 init)))
+    (test "an empty space leaves the init values" init
+      (ix-run-rbi (ix-rbi-segop V D 0) 'f64 V D (sg-f64 '()) '() (sg-f64 init)))
+    (test "integer destination" '(0 1 2 3 4 5 6 7)
+      (map (lambda (x) (- x 0)) (ix-run-rbi (ix-rbi-segop V D 0 ddt: 's32 vdt: 's32 neutral: 0) 's32 V D
+                                            (s32vector) '() (list->s32vector (iota 8)))))
+    (test "integer add" (ix-ref-rbi + (iota 8) D (iota (* N D)) ids)
+      (ix-run-rbi (ix-rbi-segop V D N ddt: 's32 vdt: 's32 neutral: 0) 's32 V D
+                  (list->s32vector (iota (* N D))) ids (list->s32vector (iota 8)))))
+  ;; f32 accumulation rounds after every step; an f64 accumulator for an
+  ;; f32 destination rounds once, when the result is stored.
+  (let* ((big 16777216.0) (vals (list big 1.0 1.0 1.0)) (ids '(0 0 0 0)))
+    (test "f32 accumulation rounds after every step" (list big)
+      (ix-run-rbi (ix-rbi-segop 1 1 4 ddt: 'f32 vdt: 'f64 init?: #f) 'f32 1 1 (sg-f64 vals) ids))
+    (test "f64 accumulation into an f32 destination rounds at the end" (list (round-to-f32 (+ big 3.0)))
+      (ix-run-rbi (ix-rbi-segop 1 1 4 ddt: 'f32 vdt: 'f64 adt: 'f64 init?: #f) 'f32 1 1 (sg-f64 vals) ids)))
+  (let ((sg (ix-rbi-segop 4 2 5)))
+    (test "kind" 'seg-reduce-by-index (segop-kind sg))
+    (test "inputs include the init operand" 3 (length (segop-inputs sg)))
+    (test "outputs are the destinations" 1 (length (segop-outputs sg))))
+  (test-error "the blocked order is rejected"
+    (make-seg-reduce-by-index #(2 1) '()
+      (list (make-rbi-result (sg-op 'f64 #(2 1) (identity-index-map 2)) #f 1.0
+                             (make-combine-spec 'add 0.0 'f64 'blocked 2)))))
+  (test-error "a combine expression is rejected"
+    (make-seg-reduce-by-index #(2) '()
+      (list (make-rbi-result (sg-op 'f64 #(2) (identity-index-map 1)) #f 1.0
+                             (make-combine-spec '(lambda (a b) (+ a b)) 0.0 'f64)))))
+  (test-error "an init of another shape is rejected"
+    (make-seg-reduce-by-index #(2) '()
+      (list (make-rbi-result (sg-op 'f64 #(2) (identity-index-map 1)) (sg-op 'f64 #(3) (identity-index-map 1))
+                             1.0 (make-combine-spec 'add 0.0 'f64)))))
+  (test-error "a body reading the index operand is rejected"
+    (make-seg-reduce-by-index #(2)
+      (list (sg-op 's32 #(2) (identity-index-map 1)))
+      (list (make-rbi-result (sg-op 'f64 #(3) (make-index-map (vector '(in 0)) #f 0.0 #f 'skip)) #f
+                             '(in 0) (make-combine-spec 'add 0.0 'f64)))))
+  (test-assert "skip is allowed on a destination map"
+    (segop? (make-seg-reduce-by-index #(2)
+              (list (sg-op 's32 #(2) (identity-index-map 1)))
+              (list (make-rbi-result (sg-op 'f64 #(3) (make-index-map (vector '(in 0)) (list '((in 0) 0 3))
+                                                                      0.0 #f 'skip))
+                                     #f 1.0 (make-combine-spec 'add 0.0 'f64)))))))
 
 
 (test-exit)

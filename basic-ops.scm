@@ -22,6 +22,9 @@
                 morph-map morph-reduce
                 ;; Scans
                 morph-scan morph-cumsum morph-cumprod
+                ;; Indexing by data (gather-ops.scm)
+                morph-gather morph-gather-along
+                morph-reduce-by-index morph-reduce-by-index-along
                 ;; Helpers
                 create-binary-morphism
                 create-unary-morphism
@@ -744,5 +747,7 @@
 (define (morph-cumprod m axis #!key (exclusive? #f) (reverse? #f) (init #f))
   "The cumulative product of m along axis; (morph-scan 'prod m axis ...)."
   (morph-scan 'prod m axis exclusive?: exclusive? reverse?: reverse? init: init))
+
+(include "gather-ops.scm")
 
 )

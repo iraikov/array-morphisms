@@ -80,6 +80,10 @@
    var-lift
    var-scan
    scan-gradient
+   var-gather
+   var-gather-along
+   var-reduce-by-index
+   var-reduce-by-index-along
 
    ;; Backward pass
    backward!
@@ -722,6 +726,104 @@
                                                 (iota (length shape)) shape))
                               (morph-shape (var-value init)))))))))))
     out))
+
+;;;; ============================================================
+;;;; Gathers and reductions by index
+;;;;
+;;;; The gradient of a gather is the reduction by index with + of the
+;;;; output gradient into zeros of the source's shape, and the gradient of
+;;;; a reduction by index with + is the output gradient for dest and its
+;;;; gather for the values.  Indices get no gradient.
+;;;; ============================================================
+
+;; The array of indices, which may be given as a variable or an array.
+(define (index-array who indices)
+  (cond ((morph-variable? indices) (var-value indices))
+        ((array-morphism? indices) indices)
+        (else (error who "indices must be an array morphism or a variable" indices))))
+
+;; A concrete array of zeros with the shape of m and the dtype of g.
+(define (grad-zeros-like m g)
+  (let* ((shape (morph-shape m))
+         (dtype (morph-dtype g)))
+    (make-morphism (allocate-typed-vector dtype (shape-size shape)) (vector->list shape) dtype)))
+
+(define (var-gather v indices #!key (axis 0) (batch-dims 0) (mode 'error) (fill 0))
+  "Gradient-tracking gather (see morph-gather).  indices is an array or a
+   variable and gets no gradient.  Backward: dv is the reduction by index
+   with + of g into zeros of v's shape, along the same axis and batch
+   axes; the positions a gather in mode fill read as fill get nothing."
+  (let* ((x   (var-value v))
+         (ids (index-array 'var-gather indices))
+         (rg  (var-requires-grad? v))
+         (out (make-var (morph-gather x ids axis: axis batch-dims: batch-dims mode: mode fill: fill) rg)))
+    (when rg
+      (let ((ax (normalize-axis axis (vector-length (morph-shape x)))))
+        (morph-variable-parents-set! out (list v))
+        (morph-variable-grad-fn-set! out
+          (lambda (g)
+            (accumulate-grad! v (morph-reduce-by-index '+ (grad-zeros-like x g) ids g
+                                                       axis: ax batch-dims: batch-dims
+                                                       mode: (if (eq? mode 'fill) 'skip 'error)))))))
+    out))
+
+(define (var-gather-along v indices axis #!key (mode 'error) (fill 0))
+  "Gradient-tracking gather along an axis (see morph-gather-along).
+   Backward: dv is (morph-reduce-by-index-along + zeros indices g axis)."
+  (let* ((x   (var-value v))
+         (ids (index-array 'var-gather-along indices))
+         (rg  (var-requires-grad? v))
+         (out (make-var (morph-gather-along x ids axis mode: mode fill: fill) rg)))
+    (when rg
+      (let ((ax (normalize-axis axis (vector-length (morph-shape x)))))
+        (morph-variable-parents-set! out (list v))
+        (morph-variable-grad-fn-set! out
+          (lambda (g)
+            (accumulate-grad! v (morph-reduce-by-index-along '+ (grad-zeros-like x g) ids g ax
+                                                             mode: (if (eq? mode 'fill) 'skip 'error)))))))
+    out))
+
+;; The shared part of var-reduce-by-index and var-reduce-by-index-along:
+;; build is the forward constructor of (dest-morphism value-morphism), and
+;; gather the backward one of (g) for the values.
+(define (var-reduce-by-index* who op dest vals build gather)
+  (let ((rg (grad-requires? (list dest vals))))
+    (when (and rg (not (eq? op '+)))
+      (error who "a reduction by index with * , max or min has no gradient" op))
+    (let ((out (make-var (build (var-value dest) (var-value vals)) rg)))
+      (when rg
+        (morph-variable-parents-set! out (filter var-requires-grad? (list dest vals)))
+        (morph-variable-grad-fn-set! out
+          (lambda (g)
+            (when (var-requires-grad? dest) (accumulate-grad! dest g))
+            (when (var-requires-grad? vals) (accumulate-grad! vals (gather g))))))
+      out)))
+
+(define (var-reduce-by-index op dest indices vals #!key (axis 0) (batch-dims 0) (mode 'error)
+                             (order 'sequential))
+  "Gradient-tracking reduction by index (see morph-reduce-by-index); dest
+   and vals are variables, indices an array or a variable.  Backward, for
+   op +: ddest is g and dvals the gather of g by indices (0 where the
+   reduction skipped a value).  With *, max or min, a dest or vals that
+   requires grad is an error."
+  (let* ((ids (index-array 'var-reduce-by-index indices))
+         (ax  (normalize-axis axis (vector-length (morph-shape (var-value dest))))))
+    (var-reduce-by-index* 'var-reduce-by-index op dest vals
+                          (lambda (d x) (morph-reduce-by-index op d ids x axis: ax batch-dims: batch-dims
+                                                               mode: mode order: order))
+                          (lambda (g) (morph-gather g ids axis: ax batch-dims: batch-dims
+                                                    mode: (if (eq? mode 'skip) 'fill 'error) fill: 0)))))
+
+(define (var-reduce-by-index-along op dest indices vals axis #!key (mode 'error) (order 'sequential))
+  "Gradient-tracking reduction by index along an axis (see
+   morph-reduce-by-index-along); the gradients are those of
+   var-reduce-by-index with gather-along."
+  (let* ((ids (index-array 'var-reduce-by-index-along indices))
+         (ax  (normalize-axis axis (vector-length (morph-shape (var-value dest))))))
+    (var-reduce-by-index* 'var-reduce-by-index-along op dest vals
+                          (lambda (d x) (morph-reduce-by-index-along op d ids x ax mode: mode order: order))
+                          (lambda (g) (morph-gather-along g ids ax mode: (if (eq? mode 'skip) 'fill 'error)
+                                                          fill: 0)))))
 
 ;; The operations of scan-gradient on morphisms, for a scan along axis
 ;; whose result has dtype dtype.
