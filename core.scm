@@ -198,6 +198,7 @@
    
    ;; Vector allocation
    allocate-typed-vector
+   allocate-nongc-typed-vector
    
    ;; Vector access
    typed-vector-ref
@@ -765,6 +766,21 @@
     ((s64) (make-s64vector size 0))
     ((u32) (make-u32vector size 0))
     ((u64) (make-u64vector size 0))
+    (else (error "Unsupported dtype" dtype))))
+
+(define (allocate-nongc-typed-vector dtype size)
+  "Allocate a typed vector of the given size and dtype whose elements
+   live outside the garbage-collected heap.  The collector neither copies
+   nor counts them, and frees them when the vector becomes garbage.  Used
+   for the buffers of morphism contexts, which are large and long-lived
+   (the buffer pool) or large and short-lived (the trace run)."
+  (case dtype
+    ((f32) (make-f32vector size 0.0 #t #t))
+    ((f64) (make-f64vector size 0.0 #t #t))
+    ((s32) (make-s32vector size 0 #t #t))
+    ((s64) (make-s64vector size 0 #t #t))
+    ((u32) (make-u32vector size 0 #t #t))
+    ((u64) (make-u64vector size 0 #t #t))
     (else (error "Unsupported dtype" dtype))))
 
 (define (typed-vector-ref vec dtype idx)

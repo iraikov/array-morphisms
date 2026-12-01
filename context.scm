@@ -11,6 +11,14 @@
 ;;;   (finalize-context! ctx)             ; lifetime analysis + buffer plan
 ;;;   (reset-context! ctx)
 ;;;   (realize/ctx ctx morphism)          ; replay run (reuses buffers)
+;;;
+;;; The buffers of the trace run (one per allocation) and of the pool
+;;; are allocated outside the garbage-collected heap
+;;; (allocate-nongc-typed-vector).  The trace run of a large program
+;;; allocates far more than its pool; in the heap, it would grow the heap
+;;; for good, and the copying collector would keep a second space of the
+;;; same size.  Outside it, the trace buffers are freed once they become
+;;; garbage.
 
 (module array-morphisms-context
 
@@ -201,8 +209,17 @@
            `((mode . replay)
              (allocations . ,n)
              (buffers . ,n-bufs)
-             (bytes . ,(pool-bytes pool)))))
+             (bytes . ,(pool-bytes pool))
+             (allocated-bytes . ,(allocated-bytes allocs)))))
         (else `((mode . ,mode))))))
+
+  ;; The size in bytes of one element of DTYPE.
+  (define (element-bytes dtype)
+    (case dtype
+      ((f64 s64 u64) 8)
+      ((f32 s32 u32) 4)
+      ((s16 u16) 2)
+      (else 1)))
 
   ;; Total size in bytes of the pool's buffers.
   (define (pool-bytes pool)
@@ -211,12 +228,18 @@
         (if (= i (vector-length sizes))
             total
             (loop (+ i 1)
-                  (+ total (* (vector-ref sizes i)
-                              (case (vector-ref dtypes i)
-                                ((f64 s64 u64) 8)
-                                ((f32 s32 u32) 4)
-                                ((s16 u16) 2)
-                                (else 1)))))))))
+                  (+ total (* (vector-ref sizes i) (element-bytes (vector-ref dtypes i)))))))))
+
+  ;; Total size in bytes of the recorded allocations: the memory the
+  ;; trace run allocated, every allocation in a buffer of its own.
+  (define (allocated-bytes allocs)
+    (let loop ((i 0) (total 0))
+      (if (= i (vector-length allocs))
+          total
+          (let ((rec (vector-ref allocs i)))
+            (loop (+ i 1)
+                  (+ total (* (allocation-rec-size rec)
+                              (element-bytes (allocation-rec-dtype rec)))))))))
 
   (define (realize-segop/ctx ctx inputs outs run!)
     "Realize a computation with several outputs through context ctx.
@@ -239,7 +262,7 @@
                    (size  (shape-size shape))
                    (id    (morphism-context-counter ctx))
                    (buf   (case mode
-                            ((trace)  (allocate-typed-vector dtype size))
+                            ((trace)  (allocate-nongc-typed-vector dtype size))
                             ((replay) (get-workspace-buffer (morphism-context-pool ctx)
                                                             id dtype size))
                             (else (error "realize-segop/ctx: unknown mode" mode)))))
@@ -481,8 +504,8 @@
       (do ((i 0 (+ i 1)))
           ((= i num-bufs))
         (vector-set! buffers-vec i
-                     (allocate-typed-vector (vector-ref dtypes-vec i)
-                                            (vector-ref sizes-vec  i))))
+                     (allocate-nongc-typed-vector (vector-ref dtypes-vec i)
+                                                  (vector-ref sizes-vec  i))))
 
       (make-buffer-pool buffers-vec dtypes-vec assignment sizes-vec)))
 

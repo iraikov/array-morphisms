@@ -454,7 +454,10 @@
      trace-ms (the first call), first-replay-ms (the second call, which
      compiles the replay plan), plan (replay-plan-stats, once the plan
      exists), wrt (the arguments differentiated) and unused (the
-     arguments the program does not read)."
+     arguments the program does not read), memory (the context-stats
+     of the specialization's morphism context, once it has been called
+     twice: bytes, the size of its buffer pool, and allocated-bytes, the
+     memory its first call allocated, one buffer per value)."
     (map (lambda (s)
            `((key . ,(spec-key s))
              (wrt . ,(spec-wrt-names s))
@@ -464,7 +467,8 @@
              (trace-ms . ,(spec-trace-ms s))
              (first-replay-ms . ,(spec-first-replay-ms s))
              (plan . ,(and (ssa-program-replay-plan (spec-program s))
-                           (replay-plan-stats (spec-program s))))))
+                           (replay-plan-stats (spec-program s))))
+             (memory . ,(context-stats (spec-ctx s)))))
          (ssa-function-specs f)))
 
   (define (ssa-function-forget! f)

@@ -631,7 +631,7 @@
                      ;; Obtain result buffer for this allocation slot.
                      (result-data
                       (case mode
-                        ((trace)  (allocate-typed-vector dtype size))
+                        ((trace)  (allocate-nongc-typed-vector dtype size))
                         ((replay) (get-buf! alloc-id dtype size))
                         (else (error "realize-morphism-expr/ctx: unknown mode"
                                      mode))))
@@ -723,7 +723,7 @@
                      (input-id (get-allocation-id src)))
                 (case mode
                   ((trace)
-                   (let ((result-data (allocate-typed-vector dtype size)))
+                   (let ((result-data (allocate-nongc-typed-vector dtype size)))
                      (execute-framed-reduction
                       op result-data shape
                       src-data src-shape src-strides src-offset

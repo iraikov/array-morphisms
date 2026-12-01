@@ -250,7 +250,12 @@
     (test "one specialization for one signature" 1
       (length (ssa-function-specializations f)))
     (test "the calls replayed it" 4
-      (cdr (assq 'calls (car (ssa-function-stats f)))))))
+      (cdr (assq 'calls (car (ssa-function-stats f)))))
+    (test-assert "the buffer pool is no larger than the memory of the first call"
+      (let ((memory (cdr (assq 'memory (car (ssa-function-stats f))))))
+        (and (eq? 'replay (cdr (assq 'mode memory)))
+             (< 0 (cdr (assq 'bytes memory)))
+             (<= (cdr (assq 'bytes memory)) (cdr (assq 'allocated-bytes memory))))))))
 
 (test-group "SSA functions: specializations"
 
