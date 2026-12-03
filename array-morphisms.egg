@@ -4,7 +4,7 @@
  ; Your egg's license:
  (license "LGPL-3")
 
- (version "3.0")
+ (version "3.1")
 
  ; Egg category
  (category data)
