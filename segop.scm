@@ -17,7 +17,8 @@
 ;;; internal representation, which expresses parallel code as operations
 ;;; (SegMap, SegRed, SegScan and others) over an iteration space [1, 2].
 ;;; seg-map, seg-reduce and seg-scan take their structure from SegMap,
-;;; SegRed and SegScan.  The fusion
+;;; SegRed and SegScan, and seg-reduce-by-index from SegHist, the form of
+;;; Futhark's reduce_by_index [4].  The fusion
 ;;; of a map into the reduction that reads it, with the map's value kept as
 ;;; an extra output when other code needs it, follows Futhark's redomap
 ;;; construct [3].
@@ -29,6 +30,8 @@
 ;;;       Incremental Flattening for Nested Data Parallelism.  PPoPP 2019.
 ;;;   [3] T. Henriksen, K. F. Larsen and C. E. Oancea.  Design and GPGPU
 ;;;       Performance of Futhark's Redomap Construct.  ARRAY 2016.
+;;;   [4] T. Henriksen, S. Hellfritzsch, P. Sadayappan and C. E. Oancea.
+;;;       Compiling Generalized Histograms for GPU.  SC 2020.
 ;;;
 ;;; The bodies refer to the ops of the scalar-op table by name, so a code
 ;;; generator can read them.  A segop also keeps the Scheme combiner it was
@@ -41,9 +44,21 @@
 ;;; Index expressions
 ;;;
 ;;;   ie ::= n | (dim d) | (+ ie ie) | (* n ie) | (floordiv ie n) | (mod ie n)
+;;;        | (in k)
 ;;;
 ;;; n is an exact integer and d an iteration dimension.  floordiv and mod
-;;; round towards minus infinity.
+;;; round towards minus infinity.  (in k) is the value of input k of the
+;;; same segop at the current point, read through input k's own map and
+;;; used as an integer: it makes an index depend on data, as in a gather.
+;;; Input k is then an index operand: its own map has no (in ...) term, its
+;;; dtype is s32, s64, f32 or f64 (a float must hold an integer), and no
+;;; body reads it as a value.  A map with (in k) terms is indirect; it has
+;;; no linear form, so it is never fused or run by the strided loops.
+;;;
+;;; A guard of an index map may contain (in k) terms too.  The map's miss
+;;; field says what a read does where the guard fails: fill (read the fill
+;;; value), error (signal an error) or skip (for the destination of a
+;;; seg-reduce-by-index only: the point contributes nothing).
 ;;;
 ;;; Scalar expressions (segop bodies)
 ;;;
@@ -69,11 +84,15 @@
    eval-index-expr
    simplify-index-expr
    index-expr-dims
+   index-expr-indirect?
+   index-expr-affine
 
    ;; Index maps
    make-index-map
    index-map?
-   index-map-exprs index-map-guard index-map-fill index-map-proc
+   index-map-exprs index-map-guard index-map-fill index-map-proc index-map-miss
+   index-map-indirect?
+   index-map-index-operands
    index-map-rank
    index-map-opaque?
    identity-index-map
@@ -95,6 +114,8 @@
    segop-operand-slot segop-operand-dtype segop-operand-shape
    segop-operand-strides segop-operand-offset segop-operand-map
    segop-operand-linear
+   segop-operand-indirect-parts
+   segop-operand-plain-index?
 
    ;; Scalar expressions
    scalar-expr-valid?
@@ -124,10 +145,15 @@
    scan-result-out scan-result-body scan-result-combine scan-result-seed
    scan-result-exclusive? scan-result-swapped? scan-result-aux
 
+   ;; Reductions by index
+   make-rbi-result
+   rbi-result?
+   rbi-result-dest rbi-result-init rbi-result-body rbi-result-combine
+
    ;; Segops
    segop segop?
-   seg-map seg-reduce seg-scan seg-lib
-   make-seg-map make-seg-reduce make-seg-scan make-seg-lib
+   seg-map seg-reduce seg-scan seg-reduce-by-index seg-lib
+   make-seg-map make-seg-reduce make-seg-scan make-seg-reduce-by-index make-seg-lib
    segop-kind
    segop-space
    segop-inputs
@@ -201,28 +227,56 @@
            ((floordiv mod)
             (and (= (length ie) 3) (index-expr? (cadr ie))
                  (exact-integer? (caddr ie)) (> (caddr ie) 0)))
+           ((in) (and (= (length ie) 2) (exact-integer? (cadr ie)) (>= (cadr ie) 0)))
            (else #f)))))
 
 (define (floordiv a n) (quotient (- a (modulo a n)) n))
 
-(define (eval-index-expr ie coords)
+(define (eval-index-expr ie coords #!optional (read-index #f))
   "Value of index expression ie at the iteration point coords, a vector of
-   exact integers."
-  (cond ((exact-integer? ie) ie)
-        (else
-         (case (car ie)
-           ((dim) (vector-ref coords (cadr ie)))
-           ((+) (+ (eval-index-expr (cadr ie) coords) (eval-index-expr (caddr ie) coords)))
-           ((*) (* (cadr ie) (eval-index-expr (caddr ie) coords)))
-           ((floordiv) (floordiv (eval-index-expr (cadr ie) coords) (caddr ie)))
-           ((mod) (modulo (eval-index-expr (cadr ie) coords) (caddr ie)))
-           (else (error 'eval-index-expr "malformed index expression" ie))))))
+   exact integers.  read-index, needed when ie has (in k) terms, is a
+   procedure giving the value of index operand k at coords as an exact
+   integer."
+  (let ev ((ie ie))
+    (cond ((exact-integer? ie) ie)
+          (else
+           (case (car ie)
+             ((dim) (vector-ref coords (cadr ie)))
+             ((+) (+ (ev (cadr ie)) (ev (caddr ie))))
+             ((*) (* (cadr ie) (ev (caddr ie))))
+             ((floordiv) (floordiv (ev (cadr ie)) (caddr ie)))
+             ((mod) (modulo (ev (cadr ie)) (caddr ie)))
+             ((in) (if read-index
+                       (read-index (cadr ie))
+                       (error 'eval-index-expr "an (in k) term needs the operand values" ie)))
+             (else (error 'eval-index-expr "malformed index expression" ie)))))))
+
+(define (index-expr-indirect? ie)
+  "True when ie contains an (in k) term."
+  (and (pair? ie)
+       (case (car ie)
+         ((in) #t)
+         ((dim) #f)
+         ((*) (index-expr-indirect? (caddr ie)))
+         ((+) (or (index-expr-indirect? (cadr ie)) (index-expr-indirect? (caddr ie))))
+         (else (index-expr-indirect? (cadr ie))))))
+
+;; The operand numbers k of the (in k) terms of ie, added to acc.
+(define (index-expr-operands ie acc)
+  (cond ((not (pair? ie)) acc)
+        ((eq? (car ie) 'in) (if (memv (cadr ie) acc) acc (cons (cadr ie) acc)))
+        ((eq? (car ie) 'dim) acc)
+        ((eq? (car ie) '*) (index-expr-operands (caddr ie) acc))
+        ((eq? (car ie) '+) (index-expr-operands (caddr ie) (index-expr-operands (cadr ie) acc)))
+        (else (index-expr-operands (cadr ie) acc))))
 
 (define (index-expr-dims ie)
-  "Sorted list of the iteration dimensions ie refers to."
+  "Sorted list of the iteration dimensions ie refers to.  An (in k) term
+   adds none: the dimensions operand k's map uses are those of that map."
   (define (walk ie acc)
     (cond ((exact-integer? ie) acc)
           ((eq? (car ie) 'dim) (if (memv (cadr ie) acc) acc (cons (cadr ie) acc)))
+          ((eq? (car ie) 'in) acc)
           ((eq? (car ie) '*) (walk (caddr ie) acc))
           ((eq? (car ie) '+) (walk (caddr ie) (walk (cadr ie) acc)))
           (else (walk (cadr ie) acc))))
@@ -240,7 +294,8 @@
 
 ;; The affine form of ie: a pair (c . terms), terms an alist d -> coefficient
 ;; with no zero coefficients, such that ie = c + sum coef * (dim d); or #f
-;; when ie contains a floordiv or mod that does not reduce to a constant.
+;; when ie contains a floordiv or mod that does not reduce to a constant, or
+;; an (in k) term.
 (define (ie->affine ie)
   (define (add a b)
     (cons (+ (car a) (car b))
@@ -271,7 +326,15 @@
                     ((and a (= n 1) (eq? (car ie) 'floordiv)) a)
                     ((and a (= n 1) (eq? (car ie) 'mod)) (cons 0 '()))
                     (else #f))))
+           ((in) #f)
            (else (error 'ie->affine "malformed index expression" ie))))))
+
+(define (index-expr-affine ie)
+  "The affine form of ie, a pair (c . terms) with terms an alist from
+   iteration dimension to coefficient, such that ie = c + the sum of
+   coefficient * (dim d); #f when ie is not affine (it has a floordiv or mod
+   that does not fold, or an (in k) term)."
+  (ie->affine ie))
 
 (define (affine->ie a)
   (let* ((terms (sort-terms (cdr a)))
@@ -302,9 +365,11 @@
                `(* ,(cadr ie) ,(simplify-index-expr (caddr ie)))))
           (else ie))))
 
-;; ie with every (dim d) replaced by (vector-ref subst d).
+;; ie with every (dim d) replaced by (vector-ref subst d).  An (in k) term
+;; stays as it is: it is read at the point through operand k's own map.
 (define (substitute-dims ie subst)
   (cond ((exact-integer? ie) ie)
+        ((eq? (car ie) 'in) ie)
         ((eq? (car ie) 'dim)
          (if (< (cadr ie) (vector-length subst))
              (vector-ref subst (cadr ie))
@@ -325,7 +390,39 @@
 ;; fill:  value read where the guard fails.
 ;; proc:  for an opaque map, a procedure from the coordinate vector to the
 ;;        operand's index vector (or #f for a padded read); otherwise #f.
-(define-record index-map exprs guard fill proc)
+;; miss:  what a read does where the guard fails: fill, error or skip (see
+;;        Index expressions above).
+(define-record-type index-map
+  (%make-index-map exprs guard fill proc miss)
+  index-map?
+  (exprs index-map-exprs)
+  (guard index-map-guard)
+  (fill  index-map-fill)
+  (proc  index-map-proc)
+  (miss  index-map-miss))
+
+(define (make-index-map exprs guard fill proc #!optional (miss 'fill))
+  "An index map with the given index expressions (a vector, or #f for an
+   opaque map), guard, fill value, opaque procedure and miss handling
+   (fill, error or skip)."
+  (unless (memq miss '(fill error skip))
+    (error 'make-index-map "miss must be fill, error or skip" miss))
+  (%make-index-map exprs guard fill proc miss))
+
+(define (index-map-indirect? m)
+  "True when an index expression or guard of m contains an (in k) term."
+  (and (index-map-exprs m)
+       (or (any index-expr-indirect? (vector->list (index-map-exprs m)))
+           (any (lambda (g) (index-expr-indirect? (car g))) (or (index-map-guard m) '())))))
+
+(define (index-map-index-operands m)
+  "Sorted list of the operands k that the (in k) terms of m read."
+  (if (index-map-exprs m)
+      (sort-integers
+       (fold index-expr-operands
+             (fold (lambda (g acc) (index-expr-operands (car g) acc)) '() (or (index-map-guard m) '()))
+             (vector->list (index-map-exprs m))))
+      '()))
 
 (define (index-map-opaque? m)
   "True when m is an opaque map (a Scheme procedure)."
@@ -425,18 +522,19 @@
    can only be executed on the host."
   (make-index-map #f #f 0.0 proc))
 
-(define (guard-holds? guard coords)
+(define (guard-holds? guard coords read-index)
   (every (lambda (g)
-           (let ((v (eval-index-expr (car g) coords)))
+           (let ((v (eval-index-expr (car g) coords read-index)))
              (and (<= (cadr g) v) (< v (caddr g)))))
          guard))
 
-(define (apply-index-map m coords)
+(define (apply-index-map m coords #!optional (read-index #f))
   "The operand index vector m gives at the iteration point coords, or #f
-   when the map's guard fails there."
+   when the map's guard fails there.  read-index gives the values of index
+   operands for the (in k) terms of an indirect map (see eval-index-expr)."
   (cond ((index-map-proc m) ((index-map-proc m) coords))
-        ((and (index-map-guard m) (not (guard-holds? (index-map-guard m) coords))) #f)
-        (else (vector-map (lambda (ie) (eval-index-expr ie coords)) (index-map-exprs m)))))
+        ((and (index-map-guard m) (not (guard-holds? (index-map-guard m) coords read-index))) #f)
+        (else (vector-map (lambda (ie) (eval-index-expr ie coords read-index)) (index-map-exprs m)))))
 
 (define (index-map-dims m)
   "Sorted list of the iteration dimensions the map refers to, including
@@ -487,7 +585,7 @@
   "The map reading through f at the point that g gives: (f o g)(i) =
    f(g(i)).  g maps the iteration space to the coordinates f is defined on.
    The guards of both maps are kept; when both have guards they must have
-   the same fill value."
+   the same fill value and miss handling."
   (cond ((or (index-map-proc f) (index-map-proc g))
          (opaque-index-map
           (lambda (coords)
@@ -507,8 +605,13 @@
                             ((equal? (index-map-fill f) (index-map-fill g)) (index-map-fill f))
                             (else (error 'compose-index-maps "guards with different fill values"
                                          (index-map-fill f) (index-map-fill g)))))
+                (miss (cond ((null? f-guard) (index-map-miss g))
+                            ((null? g-guard) (index-map-miss f))
+                            ((eq? (index-map-miss f) (index-map-miss g)) (index-map-miss f))
+                            (else (error 'compose-index-maps "guards with different miss handling"
+                                         (index-map-miss f) (index-map-miss g)))))
                 (guard (append g-guard f-guard)))
-           (make-index-map exprs (and (pair? guard) guard) fill #f)))))
+           (make-index-map exprs (and (pair? guard) guard) fill #f miss)))))
 
 (define (linear-injective? coefs space)
   "Return True when the linear map with coefficient vector coefs is one-to-one on
@@ -575,6 +678,55 @@
      o (index-map->linear (segop-operand-map o) (segop-operand-strides o)
                           (segop-operand-offset o) space-rank)))
   (segop-operand-linear-cache o))
+
+;; The parts of operand o read through an indirect map with exactly one
+;; (in 1) entry and affine others, over a space of rank rank.
+(define (segop-operand-indirect-parts o rank)
+  "The parts of operand o when its map has exactly one entry (in 1), its
+   other entries are affine in the dimensions of a space of rank rank, and
+   its guard is absent or the range check of (in 1) against the extent of
+   that axis.  The parts are a vector #(base coefs stride extent miss fill):
+   the element read at point i and index value j is at
+   base + coefs . i + stride * j, extent is the length of the indexed axis,
+   miss is the map's miss mode (error when there is no guard) and fill its
+   fill.  Returns #f for any other map."
+  (let* ((m       (segop-operand-map o))
+         (exprs   (index-map-exprs m))
+         (strides (segop-operand-strides o))
+         (shape   (segop-operand-shape o))
+         (coefs   (make-vector rank 0)))
+    (and exprs
+         (let loop ((d 0) (base (segop-operand-offset o)) (ax #f))
+           (if (= d (vector-length exprs))
+               (and ax
+                    (let ((guard (index-map-guard m))
+                          (extent (vector-ref shape ax)))
+                      (and (or (not guard) (equal? guard `(((in 1) 0 ,extent))))
+                           (vector base coefs (vector-ref strides ax) extent
+                                   (if guard (index-map-miss m) 'error) (index-map-fill m)))))
+               (let ((e (vector-ref exprs d)) (s (vector-ref strides d)))
+                 (cond ((equal? e '(in 1))
+                        (and (not ax) (loop (+ d 1) base d)))
+                       ((index-expr-affine e)
+                        => (lambda (a)
+                             (and (every (lambda (t) (< (car t) rank)) (cdr a))
+                                  (begin
+                                    (for-each (lambda (t)
+                                                (vector-set! coefs (car t)
+                                                             (+ (vector-ref coefs (car t)) (* s (cdr t)))))
+                                              (cdr a))
+                                    (loop (+ d 1) (+ base (* s (car a))) ax)))))
+                       (else #f))))))))
+
+(define (segop-operand-plain-index? o rank)
+  "True when operand o can hold the indices of a gather or reduction by
+   index over a space of rank rank: its dtype is s32, s64, f32 or f64 and it
+   is read through an unguarded affine map."
+  (and (memq (segop-operand-dtype o) '(s32 s64 f32 f64))
+       (not (index-map-guard (segop-operand-map o)))
+       (segop-operand-linear o rank)
+       #t))
+
 
 
 ;;;; ============================================================
@@ -1110,6 +1262,32 @@
   (%make-scan-result out body combine seed exclusive? swapped? aux))
 
 
+;; A result of a seg-reduce-by-index.
+;;   dest:    the output operand.  Its map takes the iteration point to the
+;;            destination element that the point's value goes to; it may
+;;            have (in k) terms and need not be one-to-one.  Where its guard
+;;            fails, miss skip drops the point and miss error signals.
+;;   init:    an operand of the destination's shape whose element at each
+;;            destination index (read through its map, from the
+;;            destination's coordinates) is the starting value there, or #f
+;;            to start from the neutral element.
+;;   body:    the value of each point.
+;;   combine: the combine spec (add, mul, max or min; sequential or
+;;            unspecified order).
+(define-record-type rbi-result
+  (%make-rbi-result dest init body combine)
+  rbi-result?
+  (dest    rbi-result-dest)
+  (init    rbi-result-init)
+  (body    rbi-result-body)
+  (combine rbi-result-combine))
+
+(define (make-rbi-result dest init body combine)
+  "A result of a seg-reduce-by-index; see the record definition for the
+   fields."
+  (%make-rbi-result dest init body combine))
+
+
 ;;;; ============================================================
 ;;;; Segops
 ;;;; ============================================================
@@ -1154,6 +1332,20 @@
     (results  list?)
     (fallback procedure-or-false?))
 
+  ;; For each result j: out_j starts as init_j (or the neutral element);
+  ;; then, for every point i of space in row-major order,
+  ;;   out_j[dmap_j(i)] = out_j[dmap_j(i)] + body_j(in_k[imap_k(i)] ...)
+  ;; with + the combine op, so that the points whose destination index is
+  ;; the same are combined in the order of the points.  dmap_j usually
+  ;; reads an index operand through (in k): this is a scatter that combines
+  ;; colliding values instead of overwriting them (Futhark's
+  ;; reduce_by_index, a generalized histogram).
+  (seg-reduce-by-index
+    (space    space-vector?)
+    (ins      list?)
+    (results  list?)
+    (fallback procedure-or-false?))
+
   ;; A named operation with a fixed backend contract, such as an index
   ;; function run on the host; attrs is an alist of its parameters.
   (seg-lib
@@ -1182,6 +1374,38 @@
     (unless (linear-injective? (cdr lin) space)
       (error who "an output map must be one-to-one" (segop-operand-map o)))))
 
+;; The dtypes an index operand may have.
+(define index-dtypes '(s32 s64 f32 f64))
+
+;; Checks the index operands of a segop with inputs ins, outputs outs,
+;; destinations dests (operands whose maps may skip points) and the scalar
+;; expressions bodies: every (in k) term of a map names an input whose own
+;; map is not indirect and whose dtype is an index dtype, no body reads an
+;; index operand, and only destinations skip.
+(define (check-index-operands who ins outs dests bodies)
+  (let* ((n  (length ins))
+         (iv (list->vector ins))
+         (index-ops '()))
+    (define (check-map m skip-ok?)
+      (when (and (eq? (index-map-miss m) 'skip) (not skip-ok?))
+        (error who "only a destination map may skip points" m))
+      (for-each (lambda (k)
+                  (unless (< k n) (error who "an (in k) term names a missing input" k n))
+                  (let ((o (vector-ref iv k)))
+                    (when (index-map-indirect? (segop-operand-map o))
+                      (error who "an index operand cannot be read through an indirect map" k))
+                    (unless (memq (segop-operand-dtype o) index-dtypes)
+                      (error who "an index operand must be s32, s64, f32 or f64"
+                             k (segop-operand-dtype o))))
+                  (unless (memv k index-ops) (set! index-ops (cons k index-ops))))
+                (index-map-index-operands m)))
+    (for-each (lambda (o) (check-map (segop-operand-map o) #f)) (append ins outs))
+    (for-each (lambda (o) (check-map (segop-operand-map o) #t)) dests)
+    (for-each (lambda (e)
+                (when (any (lambda (k) (memv k index-ops)) (scalar-expr-inputs e))
+                  (error who "a body cannot read an index operand" e)))
+              bodies)))
+
 (define (check-body who e n-in space-rank reduced?)
   (unless (scalar-expr-valid? e n-in space-rank reduced?: reduced?)
     (error who "malformed scalar expression" e)))
@@ -1202,6 +1426,7 @@
     (check-operands 'make-seg-map outs rank)
     (for-each (lambda (o) (check-output 'make-seg-map o space)) outs)
     (for-each (lambda (b) (check-body 'make-seg-map b (length ins) rank #f)) bodies)
+    (check-index-operands 'make-seg-map ins outs '() bodies)
     (seg-map space ins outs bodies fallback)))
 
 (define (make-seg-reduce space nred ins results #!optional (map-outs '()) (fallback #f))
@@ -1247,7 +1472,12 @@
                   (check-operands 'make-seg-reduce (list (car mo)) rank)
                   (check-output 'make-seg-reduce (car mo) space)
                   (check-body 'make-seg-reduce (cdr mo) (length ins) rank #f))
-                map-outs))
+                map-outs)
+      (check-index-operands 'make-seg-reduce ins
+                            (append (map red-result-out results) (map car map-outs)) '()
+                            (append (map red-result-body results)
+                                    (filter values (map red-result-finalize results))
+                                    (map cdr map-outs))))
     (seg-reduce space nred ins results map-outs fallback)))
 
 (define (make-seg-scan space ins results #!optional (fallback #f))
@@ -1297,7 +1527,59 @@
                                   "a seed input may use only the parallel dimensions" k))))
                      (scalar-expr-inputs seed)))))
      results)
+    (check-index-operands 'make-seg-scan ins (map scan-result-out results) '()
+                          (append (map scan-result-body results)
+                                  (filter values (map scan-result-seed results))
+                                  (apply append (map scan-result-aux results))))
     (seg-scan space ins results fallback)))
+
+(define (make-seg-reduce-by-index space ins results #!optional (fallback #f))
+  "A seg-reduce-by-index over space reading the operands ins.  results is a
+   non-empty list of rbi-result records.  A destination map may use (in k)
+   terms and may skip points; the combine op is add, mul, max or min, in
+   the sequential or the unspecified order.  An init operand has the
+   destination's shape and a map over the destination's coordinates with
+   no (in k) term."
+  (let ((rank (and (space-vector? space) (vector-length space))))
+    (unless rank (error 'make-seg-reduce-by-index "space must be a vector of extents" space))
+    (when (null? results) (error 'make-seg-reduce-by-index "a seg-reduce-by-index needs a result"))
+    (check-operands 'make-seg-reduce-by-index ins rank)
+    (for-each
+     (lambda (r)
+       (unless (rbi-result? r) (error 'make-seg-reduce-by-index "not an rbi-result" r))
+       (let ((spec (rbi-result-combine r))
+             (dest (rbi-result-dest r))
+             (init (rbi-result-init r)))
+         (unless (combine-spec? spec)
+           (error 'make-seg-reduce-by-index "not a combine spec" spec))
+         (unless (memq (combine-spec-op spec) '(add mul max min))
+           (error 'make-seg-reduce-by-index "the combine op must be add, mul, max or min"
+                  (combine-spec-op spec)))
+         (unless (memq (combine-spec-order spec) '(sequential unspecified))
+           (error 'make-seg-reduce-by-index "the order must be sequential or unspecified"
+                  (combine-spec-order spec)))
+         (unless (or init (combine-spec-neutral spec))
+           (error 'make-seg-reduce-by-index "a result without init needs a neutral element" spec))
+         (unless (segop-operand? dest) (error 'make-seg-reduce-by-index "not a segop operand" dest))
+         (check-operands 'make-seg-reduce-by-index (list dest) rank)
+         (when (index-map-opaque? (segop-operand-map dest))
+           (error 'make-seg-reduce-by-index "a destination map cannot be opaque"))
+         (when init
+           (unless (segop-operand? init) (error 'make-seg-reduce-by-index "not a segop operand" init))
+           (unless (equal? (segop-operand-shape init) (segop-operand-shape dest))
+             (error 'make-seg-reduce-by-index "init and destination differ in shape"
+                    (segop-operand-shape init) (segop-operand-shape dest)))
+           (check-operands 'make-seg-reduce-by-index (list init) (vector-length (segop-operand-shape dest)))
+           (when (or (index-map-opaque? (segop-operand-map init))
+                     (index-map-indirect? (segop-operand-map init)))
+             (error 'make-seg-reduce-by-index "an init map must not be opaque or indirect")))
+         (check-body 'make-seg-reduce-by-index (rbi-result-body r) (length ins) rank #f)))
+     results)
+    (check-index-operands 'make-seg-reduce-by-index ins
+                          (filter values (map rbi-result-init results))
+                          (map rbi-result-dest results)
+                          (map rbi-result-body results))
+    (seg-reduce-by-index space ins results fallback)))
 
 (define (make-seg-lib name ins outs attrs)
   "A named library operation (seg-lib) with operands ins and outs and the
@@ -1306,11 +1588,12 @@
   (seg-lib name ins outs attrs))
 
 (define (segop-kind s)
-  "seg-map, seg-reduce, seg-scan or seg-lib."
+  "seg-map, seg-reduce, seg-scan, seg-reduce-by-index or seg-lib."
   (cases segop s
     (seg-map (space ins outs bodies fallback) 'seg-map)
     (seg-reduce (space nred ins results map-outs fallback) 'seg-reduce)
     (seg-scan (space ins results fallback) 'seg-scan)
+    (seg-reduce-by-index (space ins results fallback) 'seg-reduce-by-index)
     (seg-lib (name ins outs attrs) 'seg-lib)))
 
 (define (segop-space s)
@@ -1319,14 +1602,18 @@
     (seg-map (space ins outs bodies fallback) space)
     (seg-reduce (space nred ins results map-outs fallback) space)
     (seg-scan (space ins results fallback) space)
+    (seg-reduce-by-index (space ins results fallback) space)
     (seg-lib (name ins outs attrs) #f)))
 
 (define (segop-inputs s)
-  "The input operands of s."
+  "The input operands of s; for a seg-reduce-by-index, the operands ins
+   followed by the init operands of its results."
   (cases segop s
     (seg-map (space ins outs bodies fallback) ins)
     (seg-reduce (space nred ins results map-outs fallback) ins)
     (seg-scan (space ins results fallback) ins)
+    (seg-reduce-by-index (space ins results fallback)
+      (append ins (filter values (map rbi-result-init results))))
     (seg-lib (name ins outs attrs) ins)))
 
 (define (segop-outputs s)
@@ -1337,6 +1624,7 @@
     (seg-reduce (space nred ins results map-outs fallback)
       (append (map red-result-out results) (map car map-outs)))
     (seg-scan (space ins results fallback) (map scan-result-out results))
+    (seg-reduce-by-index (space ins results fallback) (map rbi-result-dest results))
     (seg-lib (name ins outs attrs) outs)))
 
 (define (segop-fallback s)
@@ -1345,6 +1633,7 @@
     (seg-map (space ins outs bodies fallback) fallback)
     (seg-reduce (space nred ins results map-outs fallback) fallback)
     (seg-scan (space ins results fallback) fallback)
+    (seg-reduce-by-index (space ins results fallback) fallback)
     (seg-lib (name ins outs attrs) #f)))
 
 
@@ -1385,11 +1674,42 @@
           flat
           (loop (+ k 1) (+ flat (* (vector-ref strides k) (vector-ref idx k))))))))
 
-(define (read-operand o buf coords)
-  (let ((idx (apply-index-map (segop-operand-map o) coords)))
-    (if idx
-        (typed-vector-ref buf (segop-operand-dtype o) (operand-flat o idx))
-        (index-map-fill (segop-operand-map o)))))
+(define (read-operand o buf coords #!optional (read-index #f))
+  (let* ((m   (segop-operand-map o))
+         (idx (apply-index-map m coords read-index)))
+    (cond ((not idx)
+           (if (eq? (index-map-miss m) 'error)
+               (index-miss-error 'segop-interpret m coords read-index)
+               (index-map-fill m)))
+          (else
+           (when (index-map-indirect? m) (check-index-in-range 'segop-interpret o idx))
+           (typed-vector-ref buf (segop-operand-dtype o) (operand-flat o idx))))))
+
+;; The value v of index operand k as an exact integer.  A float index must
+;; hold an integer.
+(define (index-value v k)
+  (cond ((exact-integer? v) v)
+        ((and (flonum? v) (integer? v)) (inexact->exact v))
+        (else (error 'segop-interpret "an index operand holds a value that is not an integer" k v))))
+
+;; The procedure reading index operand k at coords, for the (in k) terms of
+;; indirect maps; ins-v and in-v are the vectors of input operands and of
+;; their buffers.
+(define (index-reader ins-v in-v coords)
+  (lambda (k) (index-value (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords) k)))
+
+(define (index-miss-error who m coords read-index)
+  (error who "index out of range"
+         (map (lambda (g) (list (eval-index-expr (car g) coords read-index) (cadr g) (caddr g)))
+              (index-map-guard m))))
+
+;; An index computed from data must lie inside the operand, whether or not
+;; the map has a guard, so that a read never leaves the operand's elements.
+(define (check-index-in-range who o idx)
+  (let ((shape (segop-operand-shape o)))
+    (do ((d 0 (+ d 1))) ((= d (vector-length idx)))
+      (unless (and (<= 0 (vector-ref idx d)) (< (vector-ref idx d) (vector-ref shape d)))
+        (error who "index out of range" idx shape)))))
 
 (define (write-operand! o buf coords v)
   (let ((idx (apply-index-map (segop-operand-map o) coords)))
@@ -1409,7 +1729,8 @@
 (define (segop-interpret s in-bufs out-bufs #!key (params '#()) (use-fallback #f))
   "Execute s directly from its definition.  in-bufs and out-bufs are lists
    of SRFI-4 vectors, one per input and output operand (for a seg-reduce, the
-   result outputs then the map outputs), laid out as the operands describe.
+   result outputs then the map outputs; for a seg-reduce-by-index, the
+   inputs then the init operands), laid out as the operands describe.
    params is the vector of runtime parameters.  A seg-map with a fallback
    uses it instead of its body when use-fallback is true or when an
    operand has an integer dtype.  Reductions and scans follow their
@@ -1429,7 +1750,7 @@
                                        (append ins outs)))))))
         (for-each-point space
           (lambda (coords)
-            (let* ((read (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords)))
+            (let* ((read (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords (index-reader ins-v in-v coords))))
                    (vals (if fb?
                              (list (apply fallback (map read (iota (length ins)))))
                              (map (lambda (b) (eval-scalar-expr b read params: params coords: coords))
@@ -1451,7 +1772,7 @@
           (lambda (p)
             (let* ((point (lambda (r) (vector-append p r)))
                    (reader (lambda (coords)
-                             (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords))))
+                             (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords (index-reader ins-v in-v coords)))))
                    (value-at (lambda (r body)
                                (let ((coords (point r)))
                                  (eval-scalar-expr body (reader coords)
@@ -1499,7 +1820,7 @@
           (lambda (p)
             (let* ((coords-at (lambda (r) (vector-append p (vector r))))
                    (reader (lambda (coords)
-                             (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords)))))
+                             (lambda (k) (read-operand (vector-ref ins-v k) (vector-ref in-v k) coords (index-reader ins-v in-v coords))))))
               (for-each
                (lambda (res buf)
                  (let* ((spec (scan-result-combine res))
@@ -1555,6 +1876,59 @@
                                              (vector-ref incl (- r 1)))
                                          (vector-ref incl r))))))
                results out-bufs))))))
+
+    (seg-reduce-by-index (space ins results fallback)
+      (let* ((n      (length ins))
+             (in-v   (list->vector (list-head in-bufs n)))
+             (ins-v  (list->vector ins))
+             (init-bufs (list-tail in-bufs n)))
+        ;; Each result accumulates in a row-major vector of its accumulator
+        ;; dtype, stored to the destination with its rounding at the end.
+        (let loop ((results results) (out-bufs out-bufs) (init-bufs init-bufs))
+          (unless (null? results)
+            (let* ((res   (car results))
+                   (dest  (rbi-result-dest res))
+                   (init  (rbi-result-init res))
+                   (spec  (rbi-result-combine res))
+                   (adt   (combine-spec-acc-dtype spec))
+                   (shape (segop-operand-shape dest))
+                   (dstr  (compute-strides shape))
+                   (acc   (allocate-typed-vector adt (shape-size shape)))
+                   (dmap  (segop-operand-map dest))
+                   (flat  (lambda (idx)
+                            (let f ((k 0) (pos 0))
+                              (if (= k (vector-length idx))
+                                  pos
+                                  (f (+ k 1) (+ pos (* (vector-ref dstr k) (vector-ref idx k)))))))))
+              (for-each-point shape
+                (lambda (p)
+                  (typed-vector-set! acc adt (flat p)
+                                     (if init
+                                         (read-operand init (car init-bufs) p)
+                                         (combine-spec-neutral spec)))))
+              (for-each-point space
+                (lambda (coords)
+                  (let* ((reader (index-reader ins-v in-v coords))
+                         (idx    (apply-index-map dmap coords reader)))
+                    (cond ((not idx)
+                           (when (eq? (index-map-miss dmap) 'error)
+                             (index-miss-error 'segop-interpret dmap coords reader)))
+                          (else
+                           (when (index-map-indirect? dmap)
+                             (check-index-in-range 'segop-interpret dest idx))
+                           (let* ((pos (flat idx))
+                                  (v   (eval-scalar-expr
+                                        (rbi-result-body res)
+                                        (lambda (k) (read-operand (vector-ref ins-v k)
+                                                                  (vector-ref in-v k) coords reader))
+                                        params: params coords: coords)))
+                             (typed-vector-set! acc adt pos
+                                                (combine-step spec (typed-vector-ref acc adt pos) v))))))))
+              (for-each-point shape
+                (lambda (p)
+                  (typed-vector-set! (car out-bufs) (segop-operand-dtype dest) (operand-flat dest p)
+                                     (typed-vector-ref acc adt (flat p)))))
+              (loop (cdr results) (cdr out-bufs) (if init (cdr init-bufs) init-bufs)))))))
 
     (seg-lib (name ins outs attrs)
       (error 'segop-interpret "a seg-lib has no reference semantics" name))))

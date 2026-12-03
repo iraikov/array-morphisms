@@ -7,6 +7,8 @@
         
   (;; Structural morphisms
    morph-reshape
+   morph-stop-gradient
+   stop-gradient-morphism?
    morph-transpose
    morph-slice
    morph-concat
@@ -136,6 +138,32 @@
            `((original-shape . ,current-shape))
            new-batch-axis)))))
   
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;;; Stop-gradient
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  (define (morph-stop-gradient m)
+    "The values of M, as a zero-copy view, through which no gradient
+     flows.  It is a reshape of M to its own shape whose metadata carries
+     the entry (stop-gradient . #t), so every path that realizes, lowers,
+     fuses or replays a reshape treats it as a view; ssa-vjp emits no
+     gradient through it, and values computed from it alone do not count
+     as depending on a trainable parameter."
+    (let ((r (morph-reshape m (get-morphism-shape m))))
+      (cases array-morphism r
+        (morphism-expr (mid op operands index-fn shape dtype metadata batch-axis)
+          (morphism-expr mid op operands index-fn shape dtype
+                         (cons '(stop-gradient . #t) metadata) batch-axis))
+        (else (error 'morph-stop-gradient "unexpected reshape result" r)))))
+
+  (define (stop-gradient-morphism? m)
+    "True when M is a stop-gradient view made by morph-stop-gradient."
+    (cases array-morphism m
+      (morphism-expr (mid op operands index-fn shape dtype metadata batch-axis)
+        (and (eq? op 'reshape)
+             (let ((e (assq 'stop-gradient metadata))) (and e (cdr e) #t))))
+      (else #f)))
+
   (define (validate-reshape current-size new-shape)
     "Validate reshape is size-preserving"
     (let ((new-size (shape-size new-shape)))

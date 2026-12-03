@@ -3,7 +3,7 @@
 ;;; Lowering of SSA bindings to segops, and the two built-in segop
 ;;; backends that turn them into replay executors.  Included into the
 ;;; array-morphisms-ssa module.  Element-wise bindings become seg-maps,
-;;; reductions and matmuls seg-reduces, affine views gathers, and the
+;;; reductions and matmuls seg-reduces, affine views strided copies, and the
 ;;; convolution ops seg-maps and seg-reduces with guarded maps; other index
 ;;; functions run on the host through a seg-lib.
 ;;;
@@ -619,7 +619,7 @@
                                         out))))))))
 
 ;;; ------------------------------------------------------------
-;;; Affine gathers and host index functions
+;;; Materialized views and host index functions
 ;;; ------------------------------------------------------------
 
 (define (lower-affine-binding fn src-tr in-ref pool-idx shape strides dtype)
@@ -762,9 +762,9 @@
                    (store buf (vector-ref offs n)
                           (apply proc (map (lambda (k) (arg offs k)) (iota n))))))))))))
 
-;; Executor of a gather (body (in 0)) into a row-major output, through the
+;; Executor of a strided copy (body (in 0)) into a row-major output, through the
 ;; active backend's copy kernel when it has one for the dtype.
-(define (gather-executor space in out)
+(define (strided-copy-executor space in out)
   (let* ((rank   (vector-length space))
          (lin    (segop-operand-linear in rank))
          (dtype  (segop-operand-dtype out))
@@ -773,29 +773,29 @@
     (lambda (deref buf)
       (let ((kernel (lookup-copy-kernel (active-activation-backend) dtype)))
         (if kernel
-            (kernel (operand-data 'gather (deref ref)) (car lin) space (cdr lin) buf)
+            (kernel (operand-data 'strided-copy (deref ref)) (car lin) space (cdr lin) buf)
             (loop deref buf))))))
 
 ;; True when every operand of a single-output seg-map has a linear form.
 (define (all-linear? ops rank)
   (every (lambda (o) (segop-operand-linear o rank)) ops))
 
-(define (gather-body? body ins fallback)
+(define (copy-body? body ins fallback)
   (and (equal? body '(in 0)) (= (length ins) 1) (not fallback)))
 
-(define (registry-gather-select sg)
+(define (registry-strided-copy-select sg)
   (cases segop sg
     (seg-map (space ins outs bodies fallback)
       (let ((rank (vector-length space)))
         (and (= (length outs) 1)
-             (gather-body? (car bodies) ins fallback)
+             (copy-body? (car bodies) ins fallback)
              (<= rank 4)
              (memq (segop-operand-dtype (car outs)) '(f32 f64))
              (eq? (segop-operand-dtype (car ins)) (segop-operand-dtype (car outs)))
              (all-linear? (append ins outs) rank)
              (equal? (segop-operand-linear (car outs) rank) (cons 0 (compute-strides space)))
              (every (lambda (c) (>= c 0)) (vector->list (cdr (segop-operand-linear (car ins) rank))))
-             (cons 'segop/gather (gather-executor space (car ins) (car outs))))))
+             (cons 'segop/strided-copy (strided-copy-executor space (car ins) (car outs))))))
     (else #f)))
 
 (define (strided-select sg)
@@ -805,8 +805,8 @@
         (and (= (length outs) 1)
              (strided-store (segop-operand-dtype (car outs)))
              (all-linear? (append ins outs) rank)
-             (cond ((gather-body? (car bodies) ins fallback)
-                    (cons 'segop/gather (strided-map-executor space ins (car outs) #f)))
+             (cond ((copy-body? (car bodies) ins fallback)
+                    (cons 'segop/strided-copy (strided-map-executor space ins (car outs) #f)))
                    (fallback
                     (cons 'segop/strided-map (strided-map-executor space ins (car outs) fallback)))
                    (else #f)))))
@@ -1251,16 +1251,402 @@
              (cons 'segop/strided-scan (strided-scan-executor space ins results)))))
     (else #f)))
 
-;; The last resort: evaluate a seg-map, a seg-reduce or a seg-scan with the
-;; reference interpreter.  The executor of a segop with several outputs
-;; takes the buffers of the outputs after the first as a list.
+;; The last resort: evaluate a seg-map, a seg-reduce, a seg-scan or a
+;; seg-reduce-by-index with the reference interpreter.  The executor of a
+;; segop with several outputs takes the buffers of the outputs after the
+;; first as a list.
 (define (interpreted-select sg)
-  (and (memq (segop-kind sg) '(seg-map seg-reduce seg-scan))
+  (and (memq (segop-kind sg) '(seg-map seg-reduce seg-scan seg-reduce-by-index))
        (let ((refs (map segop-operand-slot (segop-inputs sg))))
          (cons 'segop/interpreted
                (lambda (deref buf #!optional (extra-bufs '()))
                  (segop-interpret sg (map (lambda (r) (operand-data 'interpreted (deref r))) refs)
                                   (cons buf extra-bufs)))))))
+
+;;; ------------------------------------------------------------
+;;; Gathers and reductions by index
+;;; ------------------------------------------------------------
+;;;
+;;; A gather binding becomes a seg-map over the output shape with two
+;;; inputs: the source, read through a map whose entry for the gathered
+;;; axis is (in 1), guarded by the axis extent, and the indices, read at
+;;; the output axes that index them.  The body is (in 0).  A reduction by
+;;; index becomes a seg-reduce-by-index over the shape of its values: input
+;;; 0 is the values, input 1 the indices, the destination the pool buffer
+;;; read through the gather's map of the source (with miss skip or error),
+;;; and the init the dest input.
+;;;
+;;; The executors read the indices from their buffers at every run, so a
+;;; plan whose indices are rebound between runs uses the new values.
+;;;
+;;;   gather-rows             a gather along axis 0 of a source whose rows
+;;;                           are contiguous, into the row-major output: one
+;;;                           block copy per index
+;;;   gather                  any other layout, in the strided loop
+;;;   reduce-by-index-rows    + of contiguous f32 or f64 value rows into the
+;;;                           rows of a row-major destination
+;;;   reduce-by-index         any other layout and the ops +, *, max and
+;;;                           min, in the strided loop, in row-major order
+;;;
+;;; All four belong to the scheme backend, tried in the order above, so a
+;;; code generator placed before it takes every form it can generate.
+;;; Segops with other forms of indirect maps run in the interpreter.
+
+(define (gather-input-operand tr ref m)
+  (cases array-morphism tr
+    (concrete-array (_ s st off dt _ _) (make-segop-operand ref dt s st off m))
+    (else (error "gather lowering: input not concrete" tr))))
+
+;; The map of the source (or destination) of shape m-shape and the map of
+;; the indices, of rank i-rank, of a gather along axis ax with bd batch
+;; axes; the source map reads the indices as input 1.
+(define (gather-index-maps m-shape i-rank ax bd along? miss fill)
+  (let-values (((m-dims i-dims) (gather-geometry (vector-length m-shape) i-rank ax bd along?)))
+    (values (make-index-map (list->vector (map (lambda (d) (if d `(dim ,d) '(in 1))) m-dims))
+                            (list (list '(in 1) 0 (vector-ref m-shape ax)))
+                            fill #f miss)
+            (make-index-map (list->vector (map (lambda (d) `(dim ,d)) i-dims)) #f 0.0 #f))))
+
+(define (lower-gather-binding op meta in-traces in-refs pool-idx shape strides dtype)
+  "The seg-map of a gather or gather-along binding with meta meta (axis,
+   batch-dims, mode, fill), whose source and indices had the trace-time
+   arrays in-traces and are found at in-refs."
+  (let ((get (lambda (k) (cdr (assq k meta))))
+        (m-tr (car in-traces))
+        (i-tr (cadr in-traces)))
+    (let-values (((m-map i-map)
+                  (gather-index-maps (get-morphism-shape m-tr) (vector-length (get-morphism-shape i-tr))
+                                     (get 'axis) (get 'batch-dims) (eq? op 'gather-along)
+                                     (if (eq? (get 'mode) 'fill) 'fill 'error) (get 'fill))))
+      (make-seg-map shape
+                    (list (gather-input-operand m-tr (car in-refs) m-map)
+                          (gather-input-operand i-tr (cadr in-refs) i-map))
+                    (list (make-segop-operand pool-idx dtype shape strides 0
+                                              (identity-index-map (vector-length shape))))
+                    '((in 0))))))
+
+(define (rbi-combine-op op) (case op ((+) 'add) ((*) 'mul) (else op)))
+
+(define (lower-reduce-by-index-binding op meta in-traces in-refs pool-idx shape strides dtype)
+  "The seg-reduce-by-index of a reduce-by-index or reduce-by-index-along
+   binding with meta meta (op, axis, batch-dims, mode, order), whose dest,
+   indices and values had the trace-time arrays in-traces and are found at
+   in-refs."
+  (let* ((get  (lambda (k) (cdr (assq k meta))))
+         (d-tr (car in-traces))
+         (i-tr (cadr in-traces))
+         (v-tr (caddr in-traces))
+         (v-shape (get-morphism-shape v-tr))
+         (rop  (get 'op)))
+    (let-values (((d-map i-map)
+                  (gather-index-maps shape (vector-length (get-morphism-shape i-tr))
+                                     (get 'axis) (get 'batch-dims) (eq? op 'reduce-by-index-along)
+                                     (if (eq? (get 'mode) 'skip) 'skip 'error) 0.0)))
+      (make-seg-reduce-by-index
+       v-shape
+       (list (gather-input-operand v-tr (caddr in-refs) (identity-index-map (vector-length v-shape)))
+             (gather-input-operand i-tr (cadr in-refs) i-map))
+       (list (make-rbi-result
+              (make-segop-operand pool-idx dtype shape strides 0 d-map)
+              (gather-input-operand d-tr (car in-refs) (identity-index-map (vector-length shape)))
+              '(in 0)
+              (make-combine-spec (rbi-combine-op rop)
+                                 (reduction-neutral (case rop ((+) 'sum) ((*) 'prod) (else rop)) dtype)
+                                 dtype (get 'order))))))))
+
+;; An index read from a buffer as an exact integer.
+(define (index-of-value v)
+  (cond ((fixnum? v) v)
+        ((and (integer? v) (exact? v)) v)
+        ((and (flonum? v) (integer? v)) (inexact->exact v))
+        (else (error "gather: an index is not an integer" v))))
+
+;; The row length L of a source or destination whose indexed axis is its
+;; axis 0 and whose other axes are contiguous rows read at the last
+;; space-rank - k space dimensions in order, k = space-rank - (rank - 1);
+;; #f when the layout is not of that form.
+(define (contiguous-rows parts o space)
+  (let* ((rank   (vector-length space))
+         (m-rank (vector-length (segop-operand-shape o)))
+         (k      (- rank (- m-rank 1)))
+         (exprs  (index-map-exprs (segop-operand-map o))))
+    (and (>= k 0)
+         (equal? (vector-ref exprs 0) '(in 1))
+         (let* ((tail (subvector space k rank))
+                (row-strides (compute-strides tail)))
+           (and (equal? (subvector (segop-operand-shape o) 1 m-rank) tail)
+                (equal? (subvector (vector-ref parts 1) k rank) row-strides)
+                (every zero? (vector->list (subvector (vector-ref parts 1) 0 k)))
+                (= (vector-ref parts 2) (shape-size tail))
+                k)))))
+
+(define (gather-executor space src idx out parts)
+  (let* ((rank  (vector-length space))
+         (s-ref (segop-operand-slot src))
+         (i-ref (segop-operand-slot idx))
+         (sdt   (segop-operand-dtype src))
+         (idt   (segop-operand-dtype idx))
+         (store (strided-store (segop-operand-dtype out)))
+         (stride (vector-ref parts 2))
+         (extent (vector-ref parts 3))
+         (fill?  (eq? (vector-ref parts 4) 'fill))
+         (fill   (vector-ref parts 5))
+         (lins  (list (cons (vector-ref parts 0) (vector-ref parts 1))
+                      (segop-operand-linear idx rank)
+                      (segop-operand-linear out rank))))
+    (lambda (deref buf)
+      (let ((sdata (operand-data 'gather (deref s-ref)))
+            (idata (operand-data 'gather (deref i-ref))))
+        (for-each-strided-point
+         space lins
+         (lambda (offs)
+           (let ((j (index-of-value (typed-vector-ref idata idt (vector-ref offs 1)))))
+             (store buf (vector-ref offs 2)
+                    (cond ((and (>= j 0) (< j extent))
+                           (typed-vector-ref sdata sdt (+ (vector-ref offs 0) (* stride j))))
+                          (fill? fill)
+                          (else (error 'gather "index out of range" j extent)))))))))))
+
+;; The gather of rows: for each index position n (row-major over the first
+;; k dimensions of space), row indices[n] of the source is copied to row n
+;; of the row-major output.
+(define (gather-rows-executor space k src idx parts)
+  (let* ((rank  (vector-length space))
+         (L     (shape-size (subvector space k rank)))
+         (s-ref (segop-operand-slot src))
+         (i-ref (segop-operand-slot idx))
+         (dt    (segop-operand-dtype src))
+         (bytes (dtype-size dt))
+         (idt   (segop-operand-dtype idx))
+         (base  (vector-ref parts 0))
+         (stride (vector-ref parts 2))
+         (extent (vector-ref parts 3))
+         (fill?  (eq? (vector-ref parts 4) 'fill))
+         (fill   (vector-ref parts 5))
+         (ilin  (segop-operand-linear idx rank))
+         (ilin-k (list (cons (car ilin) (subvector (cdr ilin) 0 k)))))
+    (lambda (deref buf)
+      (let ((sdata (operand-data 'gather (deref s-ref)))
+            (idata (operand-data 'gather (deref i-ref)))
+            (n 0))
+        (for-each-strided-point
+         (subvector space 0 k) ilin-k
+         (lambda (offs)
+           (let ((j (index-of-value (typed-vector-ref idata idt (vector-ref offs 0))))
+                 (to (* n L)))
+             (cond ((and (>= j 0) (< j extent))
+                    (move-memory! sdata buf (* L bytes) (* (+ base (* stride j)) bytes) (* to bytes)))
+                   (fill?
+                    (do ((t 0 (+ t 1))) ((= t L)) (typed-vector-set! buf dt (+ to t) fill)))
+                   (else (error 'gather "index out of range" j extent)))
+             (set! n (+ n 1)))))))))
+
+;; The parts of a seg-map that the gather executors run: a source with an
+;; indirect map (input 0), read at index input 1, body (in 0), one output
+;; with a linear form.  Returns (values parts src idx out) or #f.
+(define (gather-segop-parts sg)
+  (cases segop sg
+    (seg-map (space ins outs bodies fallback)
+      (let ((rank (vector-length space)))
+        (if (and (= (length ins) 2) (= (length outs) 1) (equal? bodies '((in 0)))
+                 (index-map-indirect? (segop-operand-map (car ins)))
+                 (segop-operand-plain-index? (cadr ins) rank)
+                 (segop-operand-linear (car outs) rank)
+                 (strided-store (segop-operand-dtype (car outs))))
+            (let ((parts (segop-operand-indirect-parts (car ins) rank)))
+              (if parts
+                  (values parts (car ins) (cadr ins) (car outs))
+                  (values #f #f #f #f)))
+            (values #f #f #f #f))))
+    (else (values #f #f #f #f))))
+
+(define (gather-rows-select sg)
+  (let-values (((parts src idx out) (gather-segop-parts sg)))
+    (and parts
+         (let* ((space (segop-space sg))
+                (k (contiguous-rows parts src space)))
+           (and k
+                (eq? (segop-operand-dtype src) (segop-operand-dtype out))
+                (equal? (segop-operand-linear out (vector-length space)) (cons 0 (compute-strides space)))
+                (every zero? (vector->list (subvector (cdr (segop-operand-linear idx (vector-length space)))
+                                                      k (vector-length space))))
+                (cons 'segop/gather-rows (gather-rows-executor space k src idx parts)))))))
+
+(define (gather-select sg)
+  (let-values (((parts src idx out) (gather-segop-parts sg)))
+    (and parts
+         (cons 'segop/gather (gather-executor (segop-space sg) src idx out parts)))))
+
+;; The parts of a seg-reduce-by-index that its executors run: values
+;; (input 0), indices (input 1), body (in 0), one result with an init, a
+;; table combine op whose accumulator dtype is the destination's.
+;; Returns (values parts vals idx dest init op) or #f values.
+(define (rbi-segop-parts sg)
+  (define (none) (values #f #f #f #f #f #f))
+  (cases segop sg
+    (seg-reduce-by-index (space ins results fallback)
+      (let ((rank (vector-length space)))
+        (if (and (= (length ins) 2) (= (length results) 1))
+            (let* ((res  (car results))
+                   (dest (rbi-result-dest res))
+                   (init (rbi-result-init res))
+                   (spec (rbi-result-combine res))
+                   (ddt  (segop-operand-dtype dest)))
+              (if (and init
+                       (equal? (rbi-result-body res) '(in 0))
+                       (eq? (combine-spec-acc-dtype spec) ddt)
+                       (strided-store ddt)
+                       (segop-operand-plain-index? (cadr ins) rank)
+                       (not (index-map-indirect? (segop-operand-map (car ins))))
+                       (segop-operand-linear (car ins) rank)
+                       (segop-operand-linear init (vector-length (segop-operand-shape dest))))
+                  (let ((parts (segop-operand-indirect-parts dest rank)))
+                    (if parts
+                        (values parts (car ins) (cadr ins) dest init (combine-spec-op spec))
+                        (none)))
+                  (none)))
+            (none))))
+    (else (none))))
+
+;; Copies init into the destination buffer buf, element by element.
+(define (rbi-copy-init! dest init idata buf)
+  (let* ((shape (segop-operand-shape dest))
+         (rank  (vector-length shape))
+         (store (strided-store (segop-operand-dtype dest)))
+         (idt   (segop-operand-dtype init)))
+    (for-each-strided-point
+     shape (list (segop-operand-linear init rank)
+                 (cons (segop-operand-offset dest) (segop-operand-strides dest)))
+     (lambda (offs) (store buf (vector-ref offs 1) (typed-vector-ref idata idt (vector-ref offs 0)))))))
+
+(define (rbi-combiner op)
+  (case op
+    ((add) +)
+    ((mul) *)
+    ((max) (lambda (a v) (if (> v a) v a)))
+    ((min) (lambda (a v) (if (< v a) v a)))))
+
+(define (reduce-by-index-executor space vals idx dest init op parts)
+  (let* ((rank   (vector-length space))
+         (v-ref  (segop-operand-slot vals))
+         (i-ref  (segop-operand-slot idx))
+         (n-ref  (segop-operand-slot init))
+         (vdt    (segop-operand-dtype vals))
+         (idt    (segop-operand-dtype idx))
+         (ddt    (segop-operand-dtype dest))
+         (store  (strided-store ddt))
+         (f      (rbi-combiner op))
+         (stride (vector-ref parts 2))
+         (extent (vector-ref parts 3))
+         (skip?  (eq? (vector-ref parts 4) 'skip))
+         (lins   (list (segop-operand-linear vals rank)
+                       (segop-operand-linear idx rank)
+                       (cons (vector-ref parts 0) (vector-ref parts 1)))))
+    (lambda (deref buf)
+      (let ((vdata (operand-data 'reduce-by-index (deref v-ref)))
+            (idata (operand-data 'reduce-by-index (deref i-ref))))
+        (rbi-copy-init! dest init (operand-data 'reduce-by-index (deref n-ref)) buf)
+        (for-each-strided-point
+         space lins
+         (lambda (offs)
+           (let ((j (index-of-value (typed-vector-ref idata idt (vector-ref offs 1)))))
+             (cond ((and (>= j 0) (< j extent))
+                    (let ((pos (+ (vector-ref offs 2) (* stride j))))
+                      (store buf pos (f (typed-vector-ref buf ddt pos)
+                                        (typed-vector-ref vdata vdt (vector-ref offs 0))))))
+                   (skip? #f)
+                   (else (error 'reduce-by-index "index out of range" j extent))))))))))
+
+;; + of value rows into destination rows: for each index position n
+;; (row-major over the first k dimensions of space), row n of the values is
+;; added, element by element in order, to row indices[n] of the row-major
+;; destination.
+(define (reduce-by-index-rows-executor space k vals idx dest init parts)
+  (let* ((rank   (vector-length space))
+         (L      (shape-size (subvector space k rank)))
+         (v-ref  (segop-operand-slot vals))
+         (i-ref  (segop-operand-slot idx))
+         (n-ref  (segop-operand-slot init))
+         (dt     (segop-operand-dtype dest))
+         (idt    (segop-operand-dtype idx))
+         (vlin   (segop-operand-linear vals rank))
+         (ilin   (segop-operand-linear idx rank))
+         (lins-k (list (cons (car vlin) (subvector (cdr vlin) 0 k))
+                       (cons (car ilin) (subvector (cdr ilin) 0 k))))
+         (base   (vector-ref parts 0))
+         (stride (vector-ref parts 2))
+         (extent (vector-ref parts 3))
+         (skip?  (eq? (vector-ref parts 4) 'skip))
+         (init-flat? (and (eq? (segop-operand-dtype init) dt)
+                          (= (segop-operand-offset init) 0)
+                          (equal? (segop-operand-strides init)
+                                  (compute-strides (segop-operand-shape init)))))
+         (size   (shape-size (segop-operand-shape dest)))
+         (add-row! (case dt
+                     ((f64) (lambda (buf to vdata from)
+                              (do ((t 0 (fx+ t 1))) ((fx= t L))
+                                (f64vector-set! buf (fx+ to t)
+                                                (fp+ (f64vector-ref buf (fx+ to t))
+                                                     (f64vector-ref vdata (fx+ from t)))))))
+                     ((f32) (lambda (buf to vdata from)
+                              (do ((t 0 (fx+ t 1))) ((fx= t L))
+                                (f32vector-set! buf (fx+ to t)
+                                                (fp+ (f32vector-ref buf (fx+ to t))
+                                                     (f32vector-ref vdata (fx+ from t))))))))))
+    (lambda (deref buf)
+      (let ((vdata (operand-data 'reduce-by-index (deref v-ref)))
+            (idata (operand-data 'reduce-by-index (deref i-ref)))
+            (ndata (operand-data 'reduce-by-index (deref n-ref))))
+        (if init-flat?
+            (unless (eq? ndata buf) (move-memory! ndata buf (* size (dtype-size dt))))
+            (rbi-copy-init! dest init ndata buf))
+        (for-each-strided-point
+         (subvector space 0 k) lins-k
+         (lambda (offs)
+           (let ((j (index-of-value (typed-vector-ref idata idt (vector-ref offs 1)))))
+             (cond ((and (>= j 0) (< j extent))
+                    (add-row! buf (+ base (* stride j)) vdata (vector-ref offs 0)))
+                   (skip? #f)
+                   (else (error 'reduce-by-index "index out of range" j extent))))))))))
+
+(define (reduce-by-index-rows-select sg)
+  (let-values (((parts vals idx dest init op) (rbi-segop-parts sg)))
+    (and parts
+         (eq? op 'add)
+         (let* ((space (segop-space sg))
+                (rank  (vector-length space))
+                (dt    (segop-operand-dtype dest))
+                (k     (contiguous-rows parts dest space))
+                (vlin  (segop-operand-linear vals rank)))
+           (and k
+                (memq dt '(f32 f64))
+                (eq? (segop-operand-dtype vals) dt)
+                (= (segop-operand-offset dest) 0)
+                (equal? (segop-operand-strides dest) (compute-strides (segop-operand-shape dest)))
+                (equal? (subvector (cdr vlin) k rank) (compute-strides (subvector space k rank)))
+                (every zero? (vector->list (subvector (cdr (segop-operand-linear idx rank)) k rank)))
+                (cons 'segop/reduce-by-index-rows
+                      (reduce-by-index-rows-executor space k vals idx dest init parts)))))))
+
+(define (reduce-by-index-select sg)
+  (let-values (((parts vals idx dest init op) (rbi-segop-parts sg)))
+    (and parts
+         (cons 'segop/reduce-by-index
+               (reduce-by-index-executor (segop-space sg) vals idx dest init op parts)))))
+
+(define (compile-gather-segop op meta in-traces in-refs pool-idx shape strides dtype)
+  "The ri-segop instruction of a gather or gather-along binding (see
+   lower-gather-binding)."
+  (or (segop-instruction (lower-gather-binding op meta in-traces in-refs pool-idx shape strides dtype)
+                         pool-idx shape strides dtype)
+      (error "compile-gather-segop: no backend accepts the gather" op)))
+
+(define (compile-reduce-by-index-segop op meta in-traces in-refs pool-idx shape strides dtype)
+  "The ri-segop instruction of a reduce-by-index or reduce-by-index-along
+   binding (see lower-reduce-by-index-binding)."
+  (or (segop-instruction (lower-reduce-by-index-binding op meta in-traces in-refs pool-idx shape strides dtype)
+                         pool-idx shape strides dtype)
+      (error "compile-reduce-by-index-segop: no backend accepts the reduction by index" op)))
 
 ;;; ------------------------------------------------------------
 ;;; Contractions
@@ -1911,7 +2297,7 @@
 ;;; with fan = c*KH*KW + kh*KW + kw, row = n*OH*OW + oh*OW + ow,
 ;;; ih = oh*SH + kh - PH and iw = ow*SW + kw - PW.  The image x is
 ;;; [N C H W] (layout nchw), [N H W C] (nhwc), or [C H W] (rank 3, nchw,
-;;; with N = 1).  col2im and conv-bwd-data gather: at (h, w) they read the
+;;; with N = 1).  col2im and conv-bwd-data read windows: at (h, w) they take the
 ;;; windows that cover it, those where h + PH - kh is a multiple of SH with
 ;;; the quotient oh in [0, OH), and likewise for w; the other terms read 0.
 ;;;
@@ -1936,10 +2322,10 @@
 
 ;; The output index oh whose window covers d at kernel index k, and the
 ;; guard entries that hold when there is one.
-(define (conv-gather d k S P) `(floordiv ,(conv-cover d k P) ,S))
-(define (conv-gather-guard d k S P O)
+(define (conv-window-index d k S P) `(floordiv ,(conv-cover d k P) ,S))
+(define (conv-window-guard d k S P O)
   (list (list `(mod ,(conv-cover d k P) ,S) 0 1)
-        (list (conv-gather d k S P) 0 O)))
+        (list (conv-window-index d k S P) 0 O)))
 
 (define (conv-fan g c kh kw)
   `(+ (* ,(* (conv-geom-KH g) (conv-geom-KW g)) ,c) (+ (* ,(conv-geom-KW g) ,kh) ,kw)))
@@ -1983,9 +2369,9 @@
          (CO (conv-geom-CO g))
          (contraction (make-combine-spec 'add 0.0 dtype 'unspecified))
          (image-out (make-index-map (conv-image g '(dim 0) '(dim 1) '(dim 2) '(dim 3)) #f 0.0 #f))
-         ;; The gather over image dimensions 2, 3 and kernel dimensions 4, 5.
-         (gh (conv-gather 2 4 SH PH)) (gw (conv-gather 3 5 SW PW))
-         (gather-guard (append (conv-gather-guard 2 4 SH PH OH) (conv-gather-guard 3 5 SW PW OW))))
+         ;; The window reads over image dimensions 2, 3 and kernel dimensions 4, 5.
+         (gh (conv-window-index 2 4 SH PH)) (gw (conv-window-index 3 5 SW PW))
+         (window-guard (append (conv-window-guard 2 4 SH PH OH) (conv-window-guard 3 5 SW PW OW))))
     (case (conv-geom-kind g)
       ((im2col)
        (list (vector N C KH KW OH OW) 0
@@ -1997,7 +2383,7 @@
       ((col2im)
        (list (vector N C H W KH KW) 2
              (list (make-index-map (conv-col g '(dim 0) (conv-fan g '(dim 1) '(dim 4) '(dim 5)) gh gw)
-                                   gather-guard 0.0 #f))
+                                   window-guard 0.0 #f))
              image-out
              '(in 0) (make-combine-spec 'add 0.0 dtype) #f))
       ((conv-fwd)
@@ -2015,7 +2401,7 @@
              '(mul (in 0) (in 1)) contraction #f))
       ((conv-bwd-data)
        (list (vector N C H W KH KW CO) 3
-             (list (make-index-map (vector (conv-row g '(dim 0) gh gw) '(dim 6)) gather-guard 0.0 #f)
+             (list (make-index-map (vector (conv-row g '(dim 0) gh gw) '(dim 6)) window-guard 0.0 #f)
                    (exprs-map (conv-fan g '(dim 1) '(dim 4) '(dim 5)) '(dim 6)))
              image-out
              '(mul (in 0) (in 1)) contraction #f))
@@ -2088,8 +2474,8 @@
     (('+ ('* (? integer? S) ('dim o)) ('+ ('dim k) (? integer? negP))) (list S o k (- negP)))
     (_ #f)))
 
-;; The parameters (S P O) of a gather guard entry pair, or #f.
-(define (parse-conv-gather-guard g1 g2)
+;; The parameters (S P O) of a window guard entry pair, or #f.
+(define (parse-conv-window-guard g1 g2)
   (match (list g1 g2)
     (((('mod ('+ ('dim _) ('+ ('* -1 ('dim _)) (? integer? P))) (? integer? S)) 0 1)
       (_ 0 (? integer? O)))
@@ -2128,8 +2514,8 @@
                    (if (= rank 3)
                        (try 'nchw 1 2)
                        (or (try 'nchw 2 3) (try 'nhwc 1 2)))))))
-         (gather-geom
-          ;; From a gather operand and the image output.
+         (window-geom
+          ;; From a window operand and the image output.
           (lambda (o CO)
             (let* ((guard (index-map-guard (segop-operand-map o)))
                    (shape (segop-operand-shape out))
@@ -2140,8 +2526,8 @@
                                  ((equal? exprs '#((dim 1) (dim 2) (dim 3))) 'nchw)
                                  (else #f)))
                    (h (and guard (= (length guard) 4)
-                           (parse-conv-gather-guard (list-ref guard 0) (list-ref guard 1))))
-                   (w (and h (parse-conv-gather-guard (list-ref guard 2) (list-ref guard 3)))))
+                           (parse-conv-window-guard (list-ref guard 0) (list-ref guard 1))))
+                   (w (and h (parse-conv-window-guard (list-ref guard 2) (list-ref guard 3)))))
               (and layout w
                    (make-conv-geom kind layout rank (ext 0) (ext 1) (ext 2) (ext 3) (ext 4) (ext 5)
                                    (car h) (car w) (cadr h) (cadr w) (caddr h) (caddr w) CO))))))
@@ -2150,8 +2536,8 @@
            ((im2col) (and (= (length ins) 1) (image-geom (car ins) 0)))
            ((conv-fwd) (and (= (length ins) 3) (image-geom (car ins) (ext 3))))
            ((conv-bwd-weights) (and (= (length ins) 2) (image-geom (cadr ins) (ext 3))))
-           ((col2im) (and (= (length ins) 1) (gather-geom (car ins) 0)))
-           ((conv-bwd-data) (and (= (length ins) 2) (gather-geom (car ins) (ext 6))))
+           ((col2im) (and (= (length ins) 1) (window-geom (car ins) 0)))
+           ((conv-bwd-data) (and (= (length ins) 2) (window-geom (car ins) (ext 6))))
            (else #f)))))
 
 (define (index-map-equal? a b)
@@ -2340,11 +2726,15 @@
       (registry-colsum-select sg)
       (registry-elementwise-select sg)
       (select-standard-reduction sg '(axis0 axis1))
-      (registry-gather-select sg)
+      (registry-strided-copy-select sg)
       (registry-scan-select sg)))
 
 (define (scheme-select sg)
-  (or (scheme-gemm-select sg)
+  (or (gather-rows-select sg)
+      (reduce-by-index-rows-select sg)
+      (gather-select sg)
+      (reduce-by-index-select sg)
+      (scheme-gemm-select sg)
       (batched-gemm-select sg)
       (conv-select sg)
       (scheme-elementwise-select sg)

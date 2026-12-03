@@ -45,7 +45,15 @@
    ;; Compilation
    morphism-to-ssa
    ssa-constant-id
+   ssa-value-of
    ssa-loss-binding-val
+   stop-gradient-binding?
+
+   ;; Concrete-array helpers
+   concrete-row-major?
+   concrete-alloc-id
+   copy-concrete-array
+   copy-concrete-array-into
 
    ;; VJP
    ssa-vjp
@@ -93,6 +101,7 @@
   (import scheme (chicken base) (chicken time) (chicken format)
           (only (chicken fixnum) fx+ fx- fx* fx= fx< fx>=)
           (only (chicken flonum) fp+ fp- fp* fp/ fp= fpexpt)
+          (only (chicken memory) move-memory!)
           (only (scheme time) current-jiffy jiffies-per-second)
           (only (scheme base) make-parameter)
           (only srfi-1 iota fold filter map for-each append-map filter-map every any
@@ -428,7 +437,8 @@
 ;; scan carries a value from one position to the next.
 (define fusion-barrier-ops
   '(matmul batch-matmul reshape transpose broadcast-expand slice
-    im2col col2im conv2d-fwd conv2d-bwd-data conv2d-bwd-weights attention scan))
+    im2col col2im conv2d-fwd conv2d-bwd-data conv2d-bwd-weights attention scan
+    gather gather-along reduce-by-index reduce-by-index-along))
 
 ;; The largest number of nodes in a fused body, and of its inputs.
 (define fusion-max-body-size 64)
@@ -1457,7 +1467,10 @@
 
 (define (morphism-to-ssa loss-mv)
   "Compile the morph-variable graph rooted at loss-mv into an SSA program.
-   Returns an ssa-program with outputs = (list loss-binding-val) and n-params = 0."
+   Returns an ssa-program with outputs = (list loss-binding-val) and n-params = 0.
+   loss-mv may also be a list of morph-variables: the program then has one
+   output per variable, in that order, and values they share are computed
+   once."
   (let* ((constants   (make-hash-table))  ; cid-symbol -> concrete-array
          (visited-eb  (make-env-builder)) ; stable-id (symbol) -> ssa-value
          (bindings-stack (make-stack)))   ; bindings, newest first (reverse topo order)
@@ -1517,10 +1530,10 @@
                 (env-builder-extend! visited-eb (morph-stable-id m) v)
                 v)))))
 
-    (let* ((loss-m   (am:var-value loss-mv))
-           (loss-val (visit loss-m)))
+    (let ((root-vals (map (lambda (v) (visit (am:var-value v)))
+                          (if (list? loss-mv) loss-mv (list loss-mv)))))
       (make-ssa-program constants (env-builder-env visited-eb)
-                        (reverse (stack->list bindings-stack)) (list loss-val) 0 #f #f #f))))
+                        (reverse (stack->list bindings-stack)) root-vals 0 #f #f #f))))
 
 
 ;;; ============================================================
@@ -1531,6 +1544,11 @@
   "Return (const-ref cid) for morphism m if it is a constant in prog, else #f."
   (let ((v (morph-env-lookup (ssa-program-morph-to-val prog) (morph-stable-id m))))
     (and v (ssa-const-ref? v) v)))
+
+(define (ssa-value-of prog m)
+  "Return the ssa-value (a constant or a binding) of morphism m in prog,
+   or #f when prog does not compute m."
+  (morph-env-lookup (ssa-program-morph-to-val prog) (morph-stable-id m)))
 
 (define (ssa-loss-binding-val prog)
   "Return the ssa-value for the loss node (first output)."
@@ -1546,11 +1564,25 @@
 ;;;   (loss-binding-val . param-grad-binding-vals)
 ;;; ============================================================
 
-(define (ssa-vjp fwd-prog param-const-vals loss-binding-val)
+;; True for the binding of a stop-gradient view (see morph-stop-gradient).
+(define (stop-gradient-binding? b)
+  (and (eq? (ssa-binding-op b) 'reshape)
+       (let ((e (assq 'stop-gradient (ssa-binding-meta b)))) (and e (cdr e) #t))))
+
+(define (ssa-vjp fwd-prog param-const-vals loss-binding-val
+                 #!key (extra-outputs '()) (seeds '()))
   "Compute symbolic VJP of fwd-prog with respect to params.
    param-const-vals: list of (const-ref cid) ssa-values for trainable params.
-   loss-binding-val: (binding-ref bid) ssa-value for the loss node.
-   Returns extended ssa-program.  fwd-prog must not contain fused
+   loss-binding-val: (binding-ref bid) ssa-value for the loss node, or #f
+     when the gradients come from seeds only.
+   extra-outputs: ssa-values of fwd-prog kept as outputs after the gradients.
+   seeds: list of (value . (const-ref cid)) pairs: the gradient of the
+     output value is seeded with the constant cid, which the caller has
+     put into the constants of fwd-prog and may replace before each run.
+     The gradients are then those of the loss (seeded with ones) plus the
+     vector-Jacobian products sum_k <seed_k, d value_k / d param>.
+   Returns extended ssa-program, whose outputs are the loss (when given),
+   one gradient per parameter in order, then the extra outputs.  fwd-prog must not contain fused
    bindings, which have no derivative rule: a forward program realized
    through a context is fused at its first trace, so differentiate it
    before realizing it, or build it again with morphism-to-ssa."
@@ -1570,7 +1602,10 @@
          ;; Set of trainable param cid-symbols for fast membership test
          (param-cid-eb  (make-env-builder))
          ;; Loss shape/dtype
-         (loss-bid-sym  (ssa-value-id loss-binding-val)))
+         (loss-bid-sym  (and loss-binding-val (ssa-value-id loss-binding-val))))
+
+    (unless (or loss-binding-val (pair? seeds))
+      (error "ssa-vjp: a loss or seeds are needed"))
 
     ;; Index forward binding shapes and dtypes
     (for-each (lambda (b)
@@ -1617,7 +1652,8 @@
         (binding-ref (bid) (and (env-builder-lookup param-dependent-eb bid) #t))
         (const-ref (cid) (and (env-builder-lookup param-cid-eb cid) #t))))
     (for-each (lambda (b)
-                (when (any param-dependent? (ssa-binding-inputs b))
+                (when (and (not (stop-gradient-binding? b))
+                           (any param-dependent? (ssa-binding-inputs b)))
                   (env-builder-extend! param-dependent-eb (ssa-binding-name b) #t)))
               fwd-bindings)
 
@@ -1644,7 +1680,8 @@
           (fold promote-types (car in-dtypes) (cdr in-dtypes)))
          ((and (pair? op) (eq? (car op) 'reduce))
           (infer-reduction-dtype (cadr op) (car in-dtypes)))
-         ((memq op '(reshape transpose slice pad col2im map relu-deriv sigmoid-deriv tanh-deriv scan))
+         ((memq op '(reshape transpose slice pad col2im map relu-deriv sigmoid-deriv tanh-deriv scan
+                     gather gather-along reduce-by-index reduce-by-index-along))
           (car in-dtypes))
          ((memq op '(gt lt ge le eq)) 'f64)
          ((memq op '(negate abs floor ceiling sqrt exp log sin cos tan relu sigmoid tanh))
@@ -1823,7 +1860,11 @@
           ((const) (emit-const! (car args) (cadr args) dtype))
           (else (error "ssa-scan-ops: unknown operation" name)))))
 
+    ;; Seeds given by the caller
+    (for-each (lambda (s) (accumulate-input-adjoint! (car s) (cdr s))) seeds)
+
     ;; Seed: dL/dL = ones-like(loss) stored as a constant
+    (when loss-bid-sym
     (let* ((loss-bid    (find-fwd-binding fwd-bindings loss-bid-sym))
            (loss-shape  (ssa-binding-shape loss-bid))
            (loss-dtype  (ssa-binding-dtype loss-bid))
@@ -1837,7 +1878,7 @@
            (_ (hash-table-set! (ssa-program-constants fwd-prog) seed-cid seed-const))
            (_ (env-builder-extend! binding-sd-eb seed-cid (cons loss-shape loss-dtype)))
            (seed-val    (const-ref seed-cid)))
-      (env-builder-extend! adjoint-eb loss-bid-sym seed-val))
+      (accumulate-adjoint! loss-bid-sym seed-val loss-shape loss-dtype)))
 
     ;; Backward sweep: iterate bindings in reverse order
     (for-each
@@ -2125,6 +2166,10 @@
                                         (list (cons 'perm inv-perm)))))
                   (accumulate-input-adjoint! x-val dx)))
 
+                ;; stop-gradient(x) -- no gradient reaches x
+                ((and (eq? op 'reshape) (stop-gradient-binding? b))
+                 (void))
+
                 ;; reshape(x) -- dx = reshape(g, original-shape)
                 ((eq? op 'reshape)
                  (let* ((x-val   (list-ref inputs 0))
@@ -2319,6 +2364,49 @@
                             (error "ssa-vjp: a scan with a combine expression has no gradient, and this one depends on a trainable parameter"
                                    (get 'scan-op) bid-sym))))))
 
+               ;; gather(x, indices) -- dx is the reduction by index with +
+               ;; of g into zeros of x's shape, along the same axis; the
+               ;; positions a gather in mode fill filled get nothing.
+               ;; Indices get no gradient.
+               ((memq op '(gather gather-along))
+                (let ((x-val (list-ref inputs 0))
+                      (get   (lambda (k) (cdr (assq k meta)))))
+                  (when (param-dependent? x-val)
+                    (let* ((x-shape (val-shape x-val))
+                           (zeros   (emit-const! 0.0 x-shape (val-dtype g-val))))
+                      (accumulate-input-adjoint!
+                       x-val
+                       (emit! (if (eq? op 'gather) 'reduce-by-index 'reduce-by-index-along)
+                              (list zeros (list-ref inputs 1) g-val) x-shape dtype
+                              `((op . +) (axis . ,(get 'axis)) (batch-dims . ,(get 'batch-dims))
+                                (mode . ,(if (eq? (get 'mode) 'fill) 'skip 'error))
+                                (order . sequential))))))))
+
+               ;; reduce-by-index(dest, indices, values) with + -- ddest is g
+               ;; and dvalues the gather of g by indices (0 where the
+               ;; reduction skipped a value).  *, max and min have no rule;
+               ;; such a reduction whose dest or values depend on a trainable
+               ;; parameter is an error.
+               ((memq op '(reduce-by-index reduce-by-index-along))
+                (let ((d-val (list-ref inputs 0))
+                      (v-val (list-ref inputs 2))
+                      (get   (lambda (k) (cdr (assq k meta)))))
+                  (if (eq? (get 'op) '+)
+                      (begin
+                        (when (param-dependent? d-val)
+                          (accumulate-input-adjoint! d-val g-val))
+                        (when (param-dependent? v-val)
+                          (accumulate-input-adjoint!
+                           v-val
+                           (emit! (if (eq? op 'reduce-by-index) 'gather 'gather-along)
+                                  (list g-val (list-ref inputs 1)) (val-shape v-val) dtype
+                                  `((axis . ,(get 'axis)) (batch-dims . ,(get 'batch-dims))
+                                    (mode . ,(if (eq? (get 'mode) 'skip) 'fill 'error))
+                                    (fill . 0.0))))))
+                      (when (or (param-dependent? d-val) (param-dependent? v-val))
+                        (error "ssa-vjp: a reduction by index with *, max or min has no gradient, and its operands depend on a trainable parameter"
+                               (get 'op) bid-sym)))))
+
                ;; map(x, fn) -- a user procedure has no derivative.  A map whose
                ;; input does not depend on a trainable parameter passes no
                ;; gradient on and needs none; otherwise the gradient cannot be
@@ -2349,22 +2437,24 @@
     ;; allocation is recorded.  input-ids includes loss.alloc-id, which forces
     ;; compute-last-uses! to extend loss's lifetime to this final step, preventing
     ;; any backward binding from aliasing its buffer.
-    (let* ((loss-bid-b  (find-fwd-binding fwd-bindings loss-bid-sym))
-           (loss-shape  (ssa-binding-shape loss-bid-b))
-           (loss-dtype  (ssa-binding-dtype loss-bid-b))
-           ;; Zero constant with same shape as loss (alloc-id=-1, not context-tracked)
-           (zero-data   (allocate-typed-vector loss-dtype (shape-size loss-shape)))
-           (_ (let loop ((i 0) (n (shape-size loss-shape)))
-                (when (< i n)
-                  (typed-vector-set! zero-data loss-dtype i 0.0)
-                  (loop (+ i 1) n))))
-           (zero-const  (make-morphism zero-data (vector->list loss-shape) loss-dtype))
-           (zero-cid    (gensym 'cid-))
-           (_ (hash-table-set! (ssa-program-constants fwd-prog) zero-cid zero-const))
-           (_ (env-builder-extend! binding-sd-eb zero-cid (cons loss-shape loss-dtype)))
-           (zero-val    (const-ref zero-cid))
-           (loss-out-val (emit! 'add (list loss-binding-val zero-val) loss-shape loss-dtype
-                                      `((combiner . ,+))))
+    (let* ((loss-out-val
+            (and loss-bid-sym
+                 (let* ((loss-bid-b  (find-fwd-binding fwd-bindings loss-bid-sym))
+                        (loss-shape  (ssa-binding-shape loss-bid-b))
+                        (loss-dtype  (ssa-binding-dtype loss-bid-b))
+                        ;; Zero constant with same shape as loss (alloc-id=-1, not context-tracked)
+                        (zero-data   (allocate-typed-vector loss-dtype (shape-size loss-shape)))
+                        (_ (let loop ((i 0) (n (shape-size loss-shape)))
+                             (when (< i n)
+                               (typed-vector-set! zero-data loss-dtype i 0.0)
+                               (loop (+ i 1) n))))
+                        (zero-const  (make-morphism zero-data (vector->list loss-shape) loss-dtype))
+                        (zero-cid    (gensym 'cid-))
+                        (_ (hash-table-set! (ssa-program-constants fwd-prog) zero-cid zero-const))
+                        (_ (env-builder-extend! binding-sd-eb zero-cid (cons loss-shape loss-dtype)))
+                        (zero-val    (const-ref zero-cid)))
+                   (emit! 'add (list loss-binding-val zero-val) loss-shape loss-dtype
+                          `((combiner . ,+))))))
            ;; Collect param grad outputs in order of param-const-vals, one per
            ;; parameter.  A gradient computed in another dtype than its
            ;; parameter's (as when an f32 parameter meets f64 values) is cast
@@ -2396,7 +2486,13 @@
                                              (combiner . ,(cast-combiner p-dtype)))))
                                    (else g))))
                          param-const-vals))
-           (all-outputs  (cons loss-out-val grad-vals))
+           ;; The outputs: the loss when there is one, the gradients, then
+           ;; the extra outputs.  Extra outputs are forward values; the
+           ;; context pins every output's buffer, so no backward binding
+           ;; reuses it.
+           (all-outputs  (append (if loss-out-val (list loss-out-val) '())
+                                 grad-vals
+                                 extra-outputs))
            (all-bindings (append fwd-bindings (reverse (stack->list bwd-bindings-stack)))))
       ;; Fuse the joint forward+backward program.  Fusion crosses the AD
       ;; boundary: backward element-wise bindings are fused under the same
@@ -2511,7 +2607,9 @@
        (let ((perm (cdr (assq 'perm meta))))
          (morph-transpose (car inputs) perm)))
       ((eq? op 'reshape)
-       (morph-reshape (car inputs) shp))
+       (if (let ((e (assq 'stop-gradient meta))) (and e (cdr e)))
+           (morph-stop-gradient (car inputs))
+           (morph-reshape (car inputs) shp)))
       ((eq? op 'slice)
        (morph-slice (car inputs) (cdr (assq 'start meta)) (cdr (assq 'end meta))
                     (cdr (assq 'step meta))))
@@ -2522,6 +2620,21 @@
       ((eq? op 'pad)
        (morph-pad (car inputs) (cdr (assq 'padding meta)) (cdr (assq 'mode meta))
                   (cdr (assq 'value meta))))
+      ((memq op '(gather gather-along))
+       (let ((get (lambda (k) (cdr (assq k meta)))))
+         (if (eq? op 'gather)
+             (morph-gather (car inputs) (cadr inputs) axis: (get 'axis) batch-dims: (get 'batch-dims)
+                           mode: (get 'mode) fill: (get 'fill))
+             (morph-gather-along (car inputs) (cadr inputs) (get 'axis)
+                                 mode: (get 'mode) fill: (get 'fill)))))
+      ((memq op '(reduce-by-index reduce-by-index-along))
+       (let ((get (lambda (k) (cdr (assq k meta)))))
+         (if (eq? op 'reduce-by-index)
+             (morph-reduce-by-index (get 'op) (car inputs) (cadr inputs) (caddr inputs)
+                                    axis: (get 'axis) batch-dims: (get 'batch-dims)
+                                    mode: (get 'mode) order: (get 'order))
+             (morph-reduce-by-index-along (get 'op) (car inputs) (cadr inputs) (caddr inputs)
+                                          (get 'axis) mode: (get 'mode) order: (get 'order)))))
       ((eq? op 'add)    (morph+ (car inputs) (cadr inputs)))
       ((eq? op 'sub)    (morph- (car inputs) (cadr inputs)))
       ((eq? op 'mul)    (morph* (car inputs) (cadr inputs)))
@@ -3004,6 +3117,16 @@
        (compile-scan-segop meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
                            pool-idx shape strides dtype))
 
+      ;; Gathers and reductions by index: a seg-map reading through an
+      ;; indirect map, and a seg-reduce-by-index (see Gathers and reductions
+      ;; by index in segop-lower.scm).
+      ((memq op '(gather gather-along))
+       (compile-gather-segop op meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
+                             pool-idx shape strides dtype))
+      ((memq op '(reduce-by-index reduce-by-index-along))
+       (compile-reduce-by-index-segop op meta (map trace-arr-of (ssa-binding-inputs b)) in-refs
+                                      pool-idx shape strides dtype))
+
       ((eq? op 'matmul)
        (or (compile-matmul-segop (trace-arr-of (car  (ssa-binding-inputs b)))
                                  (trace-arr-of (cadr (ssa-binding-inputs b)))
@@ -3427,7 +3550,8 @@
     "Return alist with:
        (counts . alist-of-tag.count)
        (ri-index-shapes . list-of-(i . shape-vector)), the positions of the
-          segops executed by the generic strided loops, gathers, host index
+          segops executed by the generic strided loops, strided copies,
+          gathers and reductions by index in the strided loop, host index
           functions and the interpreter
        (ri-reduce-specs . list-of-(i axes keepdims? shape)), the reductions
        (conv-scratch-bytes . n), the size of the image-column buffers the
@@ -3446,7 +3570,8 @@
                      (tag (cases replay-instruction instr
                             (ri-view             (_ _)                   'ri-view)
                             (ri-segop            (_ shape _ dtype sg _ tag _)
-                              (when (memq tag '(segop/strided-map segop/gather
+                              (when (memq tag '(segop/strided-map segop/strided-copy
+                                                segop/gather segop/reduce-by-index
                                                 segop/host-index-fn segop/interpreted))
                                 (stack-push! index-shapes (cons i shape)))
                               (let ((r (and (eq? (segop-kind sg) 'seg-reduce) (standard-reduction sg))))

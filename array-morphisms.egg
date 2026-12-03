@@ -26,6 +26,7 @@
              (extension array-morphisms-segop (source "segop.scm") (csc-options "-O2" "-d1")
                         (component-dependencies array-morphisms-core array-morphisms-scalar-ops))
              (extension array-morphisms-basic-ops (source "basic-ops.scm") (csc-options "-O3" "-d1")
+                        (source-dependencies "gather-ops.scm")
                         (component-dependencies array-morphisms-scalar-ops array-morphisms-segop))
              (extension array-morphisms-blas-compat (source "blas-compat.scm")   (csc-options "-O2" "-d1"))
              (extension array-morphisms-blas-exec   (source "blas-exec.scm")     (csc-options "-O2" "-d1"))
@@ -66,6 +67,9 @@
                                                 array-morphisms-realization
                                                 array-morphisms-context
                                                 array-morphisms-activation-exec))
+             (extension array-morphisms-function    (source "ssa-function.scm") (csc-options "-O2" "-d1")
+                        (component-dependencies array-morphisms-ssa array-morphisms-grad
+                                                array-morphisms-context array-morphisms-core))
              )
 
  (test-dependencies test)

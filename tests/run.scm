@@ -20,6 +20,7 @@
 (include-relative "test-framed-reduce.scm")
 (include-relative "test-lift.scm")
 (include-relative "test-scan.scm")
+(include-relative "test-gather.scm")
 (include-relative "test-blas.scm")
 (include-relative "test-microblas.scm")
 (include-relative "test-structural-ops.scm")
@@ -32,6 +33,7 @@
 (include-relative "test-grad-check.scm")
 (include-relative "test-attention.scm")
 (include-relative "test-ssa.scm")
+(include-relative "test-ssa-function.scm")
 (include-relative "test-activation-exec.scm")
 
 (exit (min 255 (test-failure-count)))

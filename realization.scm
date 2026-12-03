@@ -27,6 +27,8 @@
    execute-routing-morphism
    execute-scan-morphism
    scan-step-procedure
+   execute-gather-morphism
+   execute-reduce-by-index-morphism
    
    ;; Value retrieval
    retrieve-value
@@ -629,7 +631,7 @@
                      ;; Obtain result buffer for this allocation slot.
                      (result-data
                       (case mode
-                        ((trace)  (allocate-typed-vector dtype size))
+                        ((trace)  (allocate-nongc-typed-vector dtype size))
                         ((replay) (get-buf! alloc-id dtype size))
                         (else (error "realize-morphism-expr/ctx: unknown mode"
                                      mode))))
@@ -721,7 +723,7 @@
                      (input-id (get-allocation-id src)))
                 (case mode
                   ((trace)
-                   (let ((result-data (allocate-typed-vector dtype size)))
+                   (let ((result-data (allocate-nongc-typed-vector dtype size)))
                      (execute-framed-reduction
                       op result-data shape
                       src-data src-shape src-strides src-offset
@@ -940,6 +942,12 @@
      ;; Scan along one axis
      ((scan-index-fn? index-fn)
       (execute-scan-morphism index-fn output-buffer shape operands dtype))
+
+     ;; Indexing by data
+     ((gather-index-fn? index-fn)
+      (execute-gather-morphism index-fn output-buffer shape operands dtype))
+     ((reduce-by-index-fn? index-fn)
+      (execute-reduce-by-index-morphism index-fn output-buffer shape operands dtype))
 
      ;; Composed - inline execution
      ((composed-index-fn? index-fn)
@@ -1858,6 +1866,127 @@
                                                  (combine-expression-arity op))
                          (error "scan: unknown op" op))))))
       (if swapped? (lambda (acc x . aux) (apply f x acc aux)) f)))
+
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;;; Gathers and reductions by index
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ;; The data, shape, strides, offset and dtype of a concrete operand.
+  (define (gather-layout who m)
+    (cases array-morphism m
+      (concrete-array (data shp strides offset dt _ _) (values data shp strides offset dt))
+      (else (error who "operand must be concrete" m))))
+
+  ;; An index value as an exact integer; a float index must hold an integer.
+  (define (gather-index-value who v)
+    (cond ((exact-integer? v) v)
+          ((and (flonum? v) (integer? v)) (inexact->exact v))
+          (else (error who "an index is not an integer" v))))
+
+  ;; The list of (stride . output-axis) pairs of the axes that dims maps to
+  ;; output axes (dims as gather-geometry returns it).
+  (define (gather-terms dims strides)
+    (let loop ((dims dims) (d 0) (acc '()))
+      (cond ((null? dims) (reverse acc))
+            ((car dims) (loop (cdr dims) (+ d 1) (cons (cons (vector-ref strides d) (car dims)) acc)))
+            (else (loop (cdr dims) (+ d 1) acc)))))
+
+  (define (gather-offset base terms coords)
+    (let loop ((ts terms) (pos base))
+      (if (null? ts)
+          pos
+          (loop (cdr ts) (+ pos (* (caar ts) (vector-ref coords (cdar ts))))))))
+
+  ;; Advances coords to the next point of shape in row-major order.
+  (define (next-point! coords shape)
+    (let inc ((d (- (vector-length shape) 1)))
+      (when (>= d 0)
+        (let ((v (+ 1 (vector-ref coords d))))
+          (if (< v (vector-ref shape d))
+              (vector-set! coords d v)
+              (begin (vector-set! coords d 0) (inc (- d 1))))))))
+
+  (define (execute-gather-morphism fn output-buffer shape operands dtype)
+    "Fill the row-major output-buffer of the given shape with the gather
+    described by the gather-index-fn fn.  operands is (m indices), realized
+    concrete arrays of any layout.  An index out of range along the axis
+    signals an error, or reads the fill value in mode fill."
+    (let*-values (((m-data m-shape m-strides m-off m-dt) (gather-layout 'execute-gather-morphism (car operands)))
+                  ((i-data i-shape i-strides i-off i-dt) (gather-layout 'execute-gather-morphism (cadr operands)))
+                  ((m-dims i-dims) (gather-geometry (vector-length m-shape) (vector-length i-shape)
+                                                    (gather-index-fn-axis fn)
+                                                    (gather-index-fn-batch-dims fn)
+                                                    (gather-index-fn-along? fn))))
+      (let* ((ax     (gather-index-fn-axis fn))
+             (extent (vector-ref m-shape ax))
+             (stride (vector-ref m-strides ax))
+             (fill?  (eq? (gather-index-fn-mode fn) 'fill))
+             (fill   (gather-index-fn-fill fn))
+             (m-terms (gather-terms m-dims m-strides))
+             (i-terms (gather-terms i-dims i-strides))
+             (size   (shape-size shape))
+             (coords (make-vector (vector-length shape) 0)))
+        (do ((pos 0 (+ pos 1))) ((= pos size))
+          (let ((j (gather-index-value 'execute-gather-morphism
+                                       (typed-vector-ref i-data i-dt (gather-offset i-off i-terms coords)))))
+            (typed-vector-set!
+             output-buffer dtype pos
+             (cond ((and (<= 0 j) (< j extent))
+                    (typed-vector-ref m-data m-dt (+ (gather-offset m-off m-terms coords) (* stride j))))
+                   (fill? fill)
+                   (else (error 'morph-gather "index out of range" j extent)))))
+          (next-point! coords shape)))))
+
+  (define (execute-reduce-by-index-morphism fn output-buffer shape operands dtype)
+    "Fill the row-major output-buffer of the given shape (that of dest)
+    with the reduction by index described by the reduce-by-index-fn fn.
+    operands is (dest indices values), realized concrete arrays of any
+    layout.  The output starts as dest; each value, in the row-major order
+    of its position, is combined into the element its index selects, and
+    the result of every step is rounded to dtype by storing it.  A value
+    whose index is out of range signals an error, or is dropped in mode
+    skip."
+    (let*-values (((d-data d-shape d-strides d-off d-dt) (gather-layout 'execute-reduce-by-index-morphism (car operands)))
+                  ((i-data i-shape i-strides i-off i-dt) (gather-layout 'execute-reduce-by-index-morphism (cadr operands)))
+                  ((v-data v-shape v-strides v-off v-dt) (gather-layout 'execute-reduce-by-index-morphism (caddr operands)))
+                  ((o-dims i-dims) (gather-geometry (vector-length shape) (vector-length i-shape)
+                                                    (reduce-by-index-fn-axis fn)
+                                                    (reduce-by-index-fn-batch-dims fn)
+                                                    (reduce-by-index-fn-along? fn))))
+      (let* ((ax      (reduce-by-index-fn-axis fn))
+             (extent  (vector-ref shape ax))
+             (o-strides (compute-strides shape))
+             (stride  (vector-ref o-strides ax))
+             (skip?   (eq? (reduce-by-index-fn-mode fn) 'skip))
+             (combine (case (reduce-by-index-fn-op fn)
+                        ((+) +)
+                        ((*) *)
+                        ((max) (lambda (a v) (if (> v a) v a)))
+                        ((min) (lambda (a v) (if (< v a) v a)))))
+             (o-terms (gather-terms o-dims o-strides))
+             (i-terms (gather-terms i-dims i-strides))
+             (v-terms (gather-terms (iota (vector-length v-shape)) v-strides))
+             (d-terms (gather-terms (iota (vector-length shape)) d-strides))
+             (coords  (make-vector (vector-length shape) 0)))
+        ;; The output starts as a row-major copy of dest.
+        (do ((pos 0 (+ pos 1))) ((= pos (shape-size shape)))
+          (typed-vector-set! output-buffer dtype pos
+                             (typed-vector-ref d-data d-dt (gather-offset d-off d-terms coords)))
+          (next-point! coords shape))
+        (let ((coords (make-vector (vector-length v-shape) 0)))
+          (do ((n 0 (+ n 1))) ((= n (shape-size v-shape)))
+            (let ((j (gather-index-value 'execute-reduce-by-index-morphism
+                                         (typed-vector-ref i-data i-dt (gather-offset i-off i-terms coords)))))
+              (cond ((and (<= 0 j) (< j extent))
+                     (let ((pos (+ (gather-offset 0 o-terms coords) (* stride j))))
+                       (typed-vector-set! output-buffer dtype pos
+                                          (combine (typed-vector-ref output-buffer dtype pos)
+                                                   (typed-vector-ref v-data v-dt
+                                                                     (gather-offset v-off v-terms coords))))))
+                    (skip? #f)
+                    (else (error 'morph-reduce-by-index "index out of range" j extent))))
+            (next-point! coords v-shape))))))
 
   (define (execute-scan-morphism fn output-buffer shape operands dtype)
     "Fill the row-major output-buffer of the given shape with the scan

@@ -1361,7 +1361,7 @@
                               segop/flat-binary segop/bias-broadcast segop/flat-ternary
                               segop/flat-broadcast segop/reduce-1d segop/reduce-axis0
                               segop/gemm segop/gemm-strided segop/gemm-epilogue
-                              segop/reduce-axis1 segop/reduce-general segop/gather
+                              segop/reduce-axis1 segop/reduce-general segop/strided-copy
                               segop/strided-map segop/strided-red segop/strided-multi-map)))
                   tags))
          (test-assert (sprintf "~A: relu keeps its symbolic body" dtype)
@@ -1582,10 +1582,10 @@
 
 
 ;;;; ============================================================
-;;;; Reductions, gathers and strided element-wise ops as segops
+;;;; Reductions, strided copies and strided element-wise ops as segops
 ;;;;
 ;;;; Forward programs are traced and replayed with the checking backend in
-;;;; place, so every reduction, gather and strided map is also evaluated by
+;;;; place, so every reduction, strided copy and strided map is also evaluated by
 ;;;; the reference interpreter.  Replay must reproduce the trace bit for
 ;;;; bit.  The executors for host index functions, integer outputs and the
 ;;;; interpreter fallback are also called directly on hand-built segops.
@@ -1690,15 +1690,15 @@
     (test "replay-plan-stats lists the reduction" '(((0 2) #t #(1 3 1)))
       (map cdr (cdr (assq 'ri-reduce-specs (replay-plan-stats prog)))))))
 
-(test-group "gathers and strided element-wise ops"
+(test-group "strided copies and strided element-wise ops"
   (let ((r (s2-run (lambda () (morph-reshape (morph-transpose (s2-src 'f64 '(3 4) s2-val) '(1 0)) #(2 6))))))
-    (test-assert "a reshape of a transposed view is a gather" (memq 'segop/gather (s2-tags (car r))))
-    (test-assert "the gather replays the trace" (s2-same-lists? (cadr r) (caddr r)))
-    (test "the gather agrees with the interpreter" 0 (list-ref r 4))
-    (test "replay-plan-stats lists the gather" '(#(2 6))
+    (test-assert "a reshape of a transposed view is a strided copy" (memq 'segop/strided-copy (s2-tags (car r))))
+    (test-assert "the strided copy replays the trace" (s2-same-lists? (cadr r) (caddr r)))
+    (test "the strided copy agrees with the interpreter" 0 (list-ref r 4))
+    (test "replay-plan-stats lists the strided copy" '(#(2 6))
       (map cdr (cdr (assq 'ri-index-shapes (replay-plan-stats (car r)))))))
 
-  ;; With a copy kernel registered, gathers call it and give the same values.
+  ;; With a copy kernel registered, strided copies call it and give the same values.
   (let* ((calls 0)
          (kernel (lambda (src offset shape strides dst)
                    (set! calls (+ calls 1))
@@ -1714,7 +1714,7 @@
       (register-activation-backend! bkend)
       (let ((with (s2-run make)))
         (register-activation-backend! saved)
-        (test-assert "the copy kernel is called by the gather" (> calls 0))
+        (test-assert "the copy kernel is called by the strided copy" (> calls 0))
         (test-assert "the copy kernel gives the same values"
           (s2-same-lists? (caddr without) (caddr with))))))
 
@@ -1775,7 +1775,7 @@
            (buf (make-f64vector 3 0.0)))
       (test "an opaque map is interpreted" 'segop/interpreted (car ex))
       ((cdr ex) (deref-of `((a . ,a))) buf)
-      (test "the interpreted gather reads the second row" '(4.0 5.0 6.0) (f64vector->list buf)))))
+      (test "the interpreted strided copy reads the second row" '(4.0 5.0 6.0) (f64vector->list buf)))))
 
 ;;;; ============================================================
 ;;;; The strided seg-reduce executor
@@ -1936,7 +1936,7 @@
 ;;;; The gradients of the replayed plan are compared with central
 ;;;; differences of the loss, realized directly from its morphism.  The
 ;;;; graphs send their backward pass through transposed element-wise ops,
-;;;; gathers, reductions with keepdims and casts.  Every plan runs with the
+;;;; strided copies, reductions with keepdims and casts.  Every plan runs with the
 ;;;; checking backend in place.
 ;;;; ============================================================
 
@@ -2028,7 +2028,7 @@
                (let ((r (am:var-reshape (am:var-transpose (car ps) '(1 0)) '(2 6))))
                  (am:var-sum (am:var* (am:var-sin r) (cadr ps)))))
              '(((3 4) f64) ((2 6) f64))
-             '(segop/gather))
+             '(segop/strided-copy))
   ;; reductions with keepdims
   (gradcheck "centering rows with a keepdims mean"
              (lambda (ps)

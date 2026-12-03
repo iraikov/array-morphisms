@@ -5,7 +5,7 @@
 ;;; Run with:
 ;;;   /home/igr/bin/chicken/bin/csi -s tests/test-context.scm
 
-(import scheme chicken.base)
+(import scheme chicken.base chicken.gc)
 (import test)
 (import (only srfi-1 every iota))
 (import (only srfi-4 f64vector-ref f64vector-set!))
@@ -218,7 +218,39 @@
            (e   (morph+ d   two)))  ; alloc 3  (can reuse alloc-1 buf)
       (realize/ctx ctx e)
       (finalize-context! ctx)
-      (<= (stats-ref (context-stats ctx) 'buffers) 2))))
+      (<= (stats-ref (context-stats ctx) 'buffers) 2)))
+
+  (test-assert "trace and pool buffers stay outside the collected heap"
+    ;; Four allocations of 2^20 doubles (8 MB each) in the trace run and
+    ;; two buffers in the pool, of which none counts in the live heap.
+    (let* ((used (lambda () (gc #t) (vector-ref (memory-statistics) 1)))
+           (before (used))
+           (ctx (make-morphism-context))
+           (n   (expt 2 20))
+           (a   (morph-from-list (make-list n 1.0) (vector n) 'f64))
+           (two (morph-from-list (make-list n 2.0) (vector n) 'f64))
+           (e   (morph+ (morph+ (morph+ (morph+ a two) two) two) two)))
+      (realize/ctx ctx e)
+      (finalize-context! ctx)
+      (reset-context! ctx)
+      (realize/ctx ctx e)
+      ;; a and two themselves take 16 MB of the heap; the pool would
+      ;; add another 16 MB.
+      (< (- (used) before) (* 3 n 8))))
+
+  (test "allocated bytes count every allocation; the pool shares buffers"
+    '(32 16)
+    ;; Four f64 allocations of 2 elements, 16 bytes each, in at most two
+    ;; buffers of the pool.
+    (let* ((ctx (make-morphism-context))
+           (a   (morph-from-list '(1.0 2.0) #(2) 'f64))
+           (two (morph-from-list '(2.0 2.0) #(2) 'f64))
+           (e   (morph+ (morph+ (morph+ (morph+ a two) two) two) two)))
+      (realize/ctx ctx e)
+      (finalize-context! ctx)
+      (let ((stats (context-stats ctx)))
+        (list (stats-ref stats 'bytes)
+              (/ (stats-ref stats 'allocated-bytes) 4))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Group 6: Multi-inference

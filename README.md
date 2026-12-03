@@ -521,6 +521,78 @@ entry in the scalar-op table. For a new activation to appear in
 differentiable SSA graphs it also needs a table entry, a `morph-<op>`
 constructor, a VJP rule in `ssa-vjp` and a case in `rebuild-morphism`.
 
+## Stop-gradient
+
+`morph-stop-gradient` (`array-morphisms-structural-ops`) and
+`var-stop-gradient` (`array-morphisms-grad`) return their input unchanged,
+but no gradient passes through them:
+
+```scheme
+(define z-next (var-stop-gradient (var-tanh (var+ (var-matmul z w) x))))
+```
+
+In an SSA program a stop-gradient is a view, so it copies nothing.
+`ssa-vjp` emits no backward bindings for a part of the program that a
+loss reaches only through a stop-gradient. That part costs a forward pass
+only, and its buffers are freed after their last forward use. A recursion
+can therefore run some steps without gradients and the last one with
+gradients, all in one program.
+
+## SSA Functions
+
+An SSA function (`array-morphisms-function`) is a computation compiled
+once and evaluated many times. It has named arguments and named
+outputs, and it can also return the gradients of its outputs with
+respect to some of its arguments:
+
+```scheme
+(import array-morphisms-function)
+
+(define f
+  (make-ssa-function
+   (lambda (args)                         ; alist: name -> variable
+     (let ((h (var-tanh (var-matmul (cdr (assq 'x args)) (cdr (assq 'w args))))))
+       `((loss . ,(var-mean (var* h h)))
+         (h . ,(var-stop-gradient h)))))
+   wrt: '(w) loss: 'loss))
+
+(let-values (((outputs grads) (ssa-function-call f `((x . ,x) (w . ,w)))))
+  ;; outputs: ((loss . array) (h . array)); grads: ((w . array))
+  ...)
+```
+
+- **Specializations.** The first call with given argument shapes and
+  dtypes builds the expression, compiles it and traces its buffer use.
+  Later calls with the same shapes replay the compiled plan. Other shapes
+  compile another specialization. `max-specializations:` bounds how many
+  are kept; the least recently used one is dropped first.
+- **Arguments.** Every call binds every argument to an array. Parameters
+  are arguments like any other, so the same function runs with other
+  weights, such as an averaged copy, without compiling again. An argument
+  is used in place when it is row-major and not a buffer of a context;
+  otherwise it is copied first. This includes an output of an earlier call
+  passed back as an argument.
+- **Gradients.** `wrt:` names the arguments to differentiate, or is a
+  predicate on names. The gradients are those of the scalar output named
+  by `loss:`, plus, for each output named in `cotangents:` (or every output,
+  with `cotangents: 'all`), the vector-Jacobian product with the array the
+  call gives for it in its own `cotangents:`.
+- **Outputs** live in the specialization's buffers until its next call.
+  `copy?: #t` returns copies, and `into:` writes chosen outputs into given
+  vectors.
+- **Contexts.** Each specialization owns its context. With `context: ctx`
+  the function runs in `ctx` instead and has one specialization.
+- **Tracing on the arguments.** With `trace-with-arguments?: #t`, the
+  expression is built on the first call's argument arrays. The build
+  procedure may then reach an argument through its own closure, as a layer
+  that holds its weights does.
+
+`ssa-function-stats` reports, for each specialization, its compile and
+trace times, its call count, its replay plan, the arguments it
+differentiates and the arguments its program does not read.
+nanograd's `make-am-function` wraps SSA functions for tensors and
+variable trees.
+
 ## Segmented Operations
 
 Between the SSA program and its replay plan, element-wise bindings are
@@ -535,15 +607,24 @@ represented as *segmented operations* (segops,
   rounds a value as storing it in an f32 array would;
 - the Scheme function it was lowered from, used to execute it on the host.
 
-There are four kinds: `seg-map` (element-wise maps, possibly with several
+There are five kinds: `seg-map` (element-wise maps, possibly with several
 outputs), `seg-reduce` (reductions, with a combine spec giving the operator,
 neutral element, accumulator precision and summation order), `seg-scan`
 (scans along the last dimension of the space, with a combine spec, an
-optional seed, and inclusive or exclusive results) and `seg-lib` (named
-library operations, such as an index function run on the host).
+optional seed, and inclusive or exclusive results), `seg-reduce-by-index`
+(each point's value combined into the destination element its map
+selects, starting from initial values; points that meet at one element
+combine in row-major order) and `seg-lib` (named library operations, such
+as an index function run on the host).
 Index maps cover identities, broadcasts, transposes, slices, reshapes
 (with `floordiv` and `mod`) and padded reads (with a guard and a fill
-value). Bodies and maps are data, so a code generator can read them and
+value). An index expression `(in k)` is the value of input `k` at the
+current point, used as an index: such an *indirect* map reads an array at
+positions held in another array, as a gather does. A map's `miss` field
+says what happens where its guard fails: `fill` reads the fill value,
+`error` signals an error, and `skip` (for a reduction's destination) drops
+the point. Indirect maps have no linear form, so they are not fused.
+Bodies and maps are data, so a code generator can read them and
 compile a kernel.
 
 The segop abstractions are inspired by and follow the design of the
@@ -586,10 +667,13 @@ lowered to a segop:
   the scanned one; a reversed scan reads and writes the scanned axis
   from its end;
 - materialized views (such as a reshape of a transposed array) become a
-  gather, a `seg-map` with the body `(in 0)`;
+  strided copy, a `seg-map` with the body `(in 0)`;
+- a gather becomes a `seg-map` over its output whose source map reads the
+  indices with `(in 1)`, and a reduction by index a `seg-reduce-by-index`
+  over its values (see Gather and Reduce-by-Index);
 - the convolution ops become segops over spaces with one dimension per
   loop index: `im2col` is a `seg-map` reading the image through a padded
-  map, `col2im` a `seg-reduce` that gathers the windows covering each pixel,
+  map, `col2im` a `seg-reduce` that sums the windows covering each pixel,
   and the forward convolution and its two gradients are contractions like
   the matrix product. They run on the convolution kernels of the BLAS
   backend, which use a buffer for the image columns; the convolutions of a
@@ -658,11 +742,19 @@ each segop instruction by its pattern:
 - scans: `segop/scan-kernel` (a kernel of the activation backend),
   `segop/scan` (a Scheme loop for the standard ops on f32 and f64) and
   `segop/strided-scan` (any other scan);
-- `segop/gather` for materialized views, `segop/host-index-fn` for index
+- gathers and reductions by index: `segop/gather-rows` (rows along axis
+  0 into a row-major output, one block copy per index),
+  `segop/reduce-by-index-rows` (`+` of f32 or f64 rows into a row-major
+  destination), `segop/gather` and `segop/reduce-by-index` (any other
+  layout or op, in the strided loop);
+- `segop/strided-copy` for materialized views, `segop/host-index-fn` for index
   functions run on the host, and `segop/interpreted`;
 - generated kernels, with the code generator of `array-morphisms-crunch`:
-  `segop/codegen-map`, `segop/codegen-red`, `segop/codegen-epilogue` and
-  `segop/codegen-scan`.
+  `segop/codegen-map`, `segop/codegen-red`, `segop/codegen-epilogue`,
+  `segop/codegen-scan`, `segop/codegen-gather` and
+  `segop/codegen-reduce-by-index` (gathers and reductions by index; the
+  rows kernels and the strided loops then run only without the code
+  generator).
 
 `replay-plan-stats` also reports `conv-scratch-bytes`, the size of the
 image-column buffers that the plan's convolutions share.
@@ -784,6 +876,63 @@ All of them give the same values. Measured on f32 and f64 cumulative sums
 of up to 1024 x 4096 elements, the crunch kernel runs about 30 to 125 times
 faster than the Scheme loop; for an exponential moving sum, a generated
 kernel runs 250 to 1000 times faster than the Scheme loop.
+
+## Gather and Reduce-by-Index
+
+A gather reads an array at positions held in another array; a reduction
+by index combines values into the positions an index array names. They
+give embeddings, the selection of each row's target class, per-group sums
+and message passing.
+
+```scheme
+(morph-gather m indices #!key (axis 0) (batch-dims 0) (mode 'error) (fill 0))
+(morph-gather-along m indices axis #!key (mode 'error) (fill 0))
+(morph-reduce-by-index op dest indices values
+                       #!key (axis 0) (batch-dims 0) (mode 'error) (order 'sequential))
+(morph-reduce-by-index-along op dest indices values axis
+                             #!key (mode 'error) (order 'sequential))
+```
+
+- `morph-gather` has NumPy's `take` semantics with TensorFlow's
+  `batch_dims`: the output has the axes of `m` before `axis`, then the
+  axes of `indices` after the batch axes, then the axes of `m` after
+  `axis`. An embedding lookup is `(morph-gather table ids)`.
+- `morph-gather-along` has `take_along_axis` semantics: `indices` has the
+  rank of `m` and the output its shape. The logit of each row's target is
+  `(morph-gather-along logits targets -1)`, with `targets` of shape `[N 1]`.
+- `morph-reduce-by-index` is the transpose of `morph-gather`: each element
+  of `values` is combined with `op` (`+`, `*`, `max` or `min`) into the
+  element of `dest` that the gather would read at its position. With `+`
+  it is a scatter-add. `morph-reduce-by-index-along` is the transpose of
+  `morph-gather-along`.
+
+Indices are arrays of dtype `s32`, `s64`, `f32` or `f64`; a float index
+must hold an integer, so float tensors can serve as indices. Negative
+indices are out of range. An index out of range is an error, unless the
+mode says otherwise: a gather in mode `fill` reads `fill` there, and a
+reduction in mode `skip` drops the value.
+
+The values that meet at one element combine in the row-major order of
+their positions (order `sequential`), each step rounded to the result
+dtype, so the result is the same on every run and in every executor.
+
+Gradients: `var-gather`, `var-gather-along`, `var-reduce-by-index` and
+`var-reduce-by-index-along` in `array-morphisms-grad`, and `ssa-vjp`. The
+gradient of a gather is the reduction by index with `+` of the output
+gradient into zeros of the source's shape; for a reduction with `+`, the
+gradient of `dest` is the output gradient and that of `values` its gather.
+Indices get no gradient (they may be given as a variable or an array).
+Reductions with `*`, `max` or `min` have no gradient.
+
+In a replay plan the indices are read from their buffer at every run, so
+an SSA function whose indices are an argument uses the indices of each
+call. With the code generator of `array-morphisms-crunch` registered,
+gathers and reductions by index run as generated kernels, with the same
+results; the rows kernels and the strided loops belong to the Scheme
+backend. Gathers and reductions by
+index are fusion barriers. `morph-lift`
+lifts them: indices with a frame into a shared table give one gather,
+and other framed operands become more batch axes.
 
 ## Frame Lifting
 
@@ -941,7 +1090,7 @@ Key modules:
 - `array-morphisms-scalar-ops-table` - The scalar-op table (op formulas, as data)
 - `array-morphisms-scalar-ops` - Combiners and expressions of the scalar ops
 - `array-morphisms-segop` - Segmented operations: index maps, bodies, interpreter, backends
-- `array-morphisms-basic-ops` - Arithmetic and transcendental operations
+- `array-morphisms-basic-ops` - Arithmetic and transcendental operations, scans, gathers and reductions by index
 - `array-morphisms-structural-ops` - Reshape, transpose, slice, stack
 - `array-morphisms-realization` - Materialization and execution
 - `array-morphisms-context` - Memory reuse contexts
@@ -953,6 +1102,7 @@ Key modules:
 - `array-morphisms-grad` - Reverse-mode automatic differentiation over morphisms
 - `array-morphisms-grad-check` - Numerical gradient checking
 - `array-morphisms-ssa` - SSA compilation of training graphs, VJP and replay
+- `array-morphisms-function` - Compiled functions with named arguments, outputs and gradients
 
 ## License
 

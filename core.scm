@@ -98,6 +98,26 @@
    scan-index-fn-neutral
    scan-index-fn-aux-count
 
+   ;; Gather and reduce-by-index index functions (indexing by data)
+   gather-index-fn?
+   make-gather-index-fn
+   gather-index-fn-axis
+   gather-index-fn-batch-dims
+   gather-index-fn-mode
+   gather-index-fn-fill
+   gather-index-fn-along?
+   reduce-by-index-fn?
+   make-reduce-by-index-fn
+   reduce-by-index-fn-op
+   reduce-by-index-fn-axis
+   reduce-by-index-fn-batch-dims
+   reduce-by-index-fn-mode
+   reduce-by-index-fn-order
+   reduce-by-index-fn-along?
+   gather-geometry
+   gather-shape
+   index-dtype?
+
    ;; col2im index functions (accumulation)
    col2im-index-fn?
    make-col2im-index-fn-record
@@ -178,6 +198,7 @@
    
    ;; Vector allocation
    allocate-typed-vector
+   allocate-nongc-typed-vector
    
    ;; Vector access
    typed-vector-ref
@@ -393,6 +414,72 @@
   "A scan index function; see the record definition for the fields."
   (%make-scan-index-fn op axis exclusive? reverse? swapped? neutral aux-count))
 
+;; Gather: out[..., j..., ...] = m[..., indices[j...], ...] along one axis.
+;;   axis:       the axis of m that the indices select along.
+;;   batch-dims: the number of leading axes that m and the indices share;
+;;               they index both arrays alike.
+;;   mode:       error (an index out of range signals an error) or fill.
+;;   fill:       the value read for an index out of range in mode fill.
+;;   along?:     #f for take semantics (the output has the axes of m before
+;;               axis, then the index axes after the batch axes, then the
+;;               axes of m after axis); #t for take-along-axis semantics
+;;               (the indices have the rank of m and the output their shape).
+;; The record holds no index values: they are the second operand.
+(define-record-type gather-index-fn
+  (make-gather-index-fn axis batch-dims mode fill along?)
+  gather-index-fn?
+  (axis       gather-index-fn-axis)
+  (batch-dims gather-index-fn-batch-dims)
+  (mode       gather-index-fn-mode)
+  (fill       gather-index-fn-fill)
+  (along?     gather-index-fn-along?))
+
+;; Reduce-by-index, the transpose of a gather: the operands are dest,
+;; indices and values; each value is combined with op into the element of
+;; dest that the gather with the same axis, batch-dims and along? reads at
+;; the value's position.
+;;   op:    +, *, max or min.
+;;   mode:  error or skip (a value whose index is out of range is dropped).
+;;   order: sequential (values combined in row-major order of their
+;;          positions) or unspecified.
+(define-record-type reduce-by-index-fn
+  (make-reduce-by-index-fn op axis batch-dims mode order along?)
+  reduce-by-index-fn?
+  (op         reduce-by-index-fn-op)
+  (axis       reduce-by-index-fn-axis)
+  (batch-dims reduce-by-index-fn-batch-dims)
+  (mode       reduce-by-index-fn-mode)
+  (order      reduce-by-index-fn-order)
+  (along?     reduce-by-index-fn-along?))
+
+(define (index-dtype? dt)
+  "True when an array of dtype dt can serve as indices: s32, s64, f32 or
+   f64 (a float index must hold an integer)."
+  (and (memq dt '(s32 s64 f32 f64)) #t))
+
+(define (gather-geometry m-rank idx-rank axis batch-dims along?)
+  "Where each axis of a gather's source and indices goes in its output.
+   Returns two lists: for each axis d of the source m, the output axis that
+   indexes it, or #f for the gathered axis (indexed by the index value);
+   for each axis of the indices, the output axis that indexes it."
+  (if along?
+      (values (map (lambda (d) (if (= d axis) #f d)) (iota m-rank))
+              (iota idx-rank))
+      (let ((extra (- idx-rank batch-dims)))
+        (values (map (lambda (d) (cond ((< d axis) d) ((= d axis) #f) (else (+ d -1 extra))))
+                     (iota m-rank))
+                (map (lambda (d) (if (< d batch-dims) d (+ axis (- d batch-dims))))
+                     (iota idx-rank))))))
+
+(define (gather-shape m-shape idx-shape axis batch-dims along?)
+  "The output shape of a gather of a source of shape m-shape with indices
+   of shape idx-shape (see gather-index-fn)."
+  (if along?
+      idx-shape
+      (list->vector (append (take (vector->list m-shape) axis)
+                            (drop (vector->list idx-shape) batch-dims)
+                            (drop (vector->list m-shape) (+ axis 1))))))
+
 (define-record-type col2im-index-fn
   (make-col2im-index-fn-record kernel-h kernel-w stride-h stride-w pad-h pad-w col-layout)
   col2im-index-fn?
@@ -427,6 +514,8 @@
       (batch-reduce-index-fn? obj)
       (col2im-index-fn? obj)
       (scan-index-fn? obj)
+      (gather-index-fn? obj)
+      (reduce-by-index-fn? obj)
       (stack-index-fn? obj)    
       (concat-index-fn? obj)   
       (procedure? obj)
@@ -677,6 +766,21 @@
     ((s64) (make-s64vector size 0))
     ((u32) (make-u32vector size 0))
     ((u64) (make-u64vector size 0))
+    (else (error "Unsupported dtype" dtype))))
+
+(define (allocate-nongc-typed-vector dtype size)
+  "Allocate a typed vector of the given size and dtype whose elements
+   live outside the garbage-collected heap.  The collector neither copies
+   nor counts them, and frees them when the vector becomes garbage.  Used
+   for the buffers of morphism contexts, which are large and long-lived
+   (the buffer pool) or large and short-lived (the trace run)."
+  (case dtype
+    ((f32) (make-f32vector size 0.0 #t #t))
+    ((f64) (make-f64vector size 0.0 #t #t))
+    ((s32) (make-s32vector size 0 #t #t))
+    ((s64) (make-s64vector size 0 #t #t))
+    ((u32) (make-u32vector size 0 #t #t))
+    ((u64) (make-u64vector size 0 #t #t))
     (else (error "Unsupported dtype" dtype))))
 
 (define (typed-vector-ref vec dtype idx)
