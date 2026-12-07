@@ -646,7 +646,8 @@
 ;;   dtype:   element type.
 ;;   shape, strides, offset: the array's layout.
 ;;   map:     index map from iteration coordinates to the array's index.
-;;   linear:  cache of index-map->linear, filled on first use.
+;;   linear:  cache of index-map->linear, an association list from
+;;            space rank to result, filled on first use of each rank.
 (define-record-type segop-operand
   (%make-segop-operand slot dtype shape strides offset map linear-cache)
   segop-operand?
@@ -668,16 +669,19 @@
     (when (and (index-map-rank map) (not (= (index-map-rank map) (vector-length shape))))
       (error 'make-segop-operand "index map rank differs from operand rank"
              (index-map-rank map) shape))
-    (%make-segop-operand slot dtype shape strides offset map 'unset))
+    (%make-segop-operand slot dtype shape strides offset map '()))
 
 (define (segop-operand-linear o space-rank)
   "The (base . coefs) form of the operand's map and layout over a space of
    rank space-rank (see index-map->linear), or #f."
-  (when (eq? (segop-operand-linear-cache o) 'unset)
-    (segop-operand-linear-cache-set!
-     o (index-map->linear (segop-operand-map o) (segop-operand-strides o)
-                          (segop-operand-offset o) space-rank)))
-  (segop-operand-linear-cache o))
+  (let ((hit (assv space-rank (segop-operand-linear-cache o))))
+    (if hit
+        (cdr hit)
+        (let ((lin (index-map->linear (segop-operand-map o) (segop-operand-strides o)
+                                      (segop-operand-offset o) space-rank)))
+          (segop-operand-linear-cache-set!
+           o (cons (cons space-rank lin) (segop-operand-linear-cache o)))
+          lin))))
 
 ;; The parts of operand o read through an indirect map with exactly one
 ;; (in 1) entry and affine others, over a space of rank rank.

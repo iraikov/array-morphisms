@@ -152,6 +152,10 @@
     (not (index-map->linear (reshape-index-map #(3 4) #(2 6)) #(6 1) 0 2)))
   (test-assert "an opaque map has no linear form"
     (not (index-map->linear (opaque-index-map (lambda (c) c)) #(1) 0 1)))
+  (test "an operand's linear form depends on the space rank"
+    '((0 . #(1)) (0 . #(1 0)) (0 . #(1)))
+    (let ((o (make-segop-operand #f 'f64 #(3) #(1) 0 (identity-index-map 1))))
+      (list (segop-operand-linear o 1) (segop-operand-linear o 2) (segop-operand-linear o 1))))
 
   (test-assert "a permutation composed with its inverse is the identity"
     (let ((m (compose-index-maps (permutation-index-map '(2 0 1)) (permutation-index-map '(1 2 0)))))
