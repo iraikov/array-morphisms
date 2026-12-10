@@ -187,6 +187,17 @@
    segop-backends
    select-segop-executor
 
+   ;; Device backends
+   make-device-backend
+   device-backend?
+   device-backend-name
+   device-backend-compile
+   device-backend-execute
+   device-backend-stats
+   current-device-backend
+   register-device-backend!
+   unregister-device-backend!
+
    ;; Plan compilation
    make-segop-plan-context
    segop-plan-context?
@@ -2098,6 +2109,63 @@
     (cond ((null? bs) #f)
           (((segop-backend-select (car bs)) s) => (lambda (r) r))
           (else (loop (cdr bs))))))
+
+;;;; ============================================================
+;;;; Device backends
+;;;; ============================================================
+
+;; A device backend runs whole replay plans on a compute device, keeping
+;; the plan's buffers there between instructions.  Where the segop backends
+;; choose an executor for one segop at a time, a device backend sees the
+;; compiled plan as a whole: its instructions, its buffer pool and its
+;; constants.
+;;
+;;   compile: (compile program plan pool) is called once, when the replay
+;;            plan of an SSA program has been compiled.  program is the
+;;            ssa-program (its constants and output specs), plan the vector
+;;            of replay instructions and pool the buffer pool.  It returns
+;;            a device plan, or #f to leave the plan to the host.
+;;   execute: (execute device-plan constants) runs one replay.  It returns
+;;            the vector of values that the host's replay would return,
+;;            with host arrays at least at the positions the program's
+;;            output specs read.
+;;   stats:   (stats device-plan) returns an alist for replay-plan-stats,
+;;            or the backend has no stats (#f).
+(define-record-type device-backend
+  (%make-device-backend name compile execute stats)
+  device-backend?
+  (name device-backend-name)
+  (compile device-backend-compile)
+  (execute device-backend-execute)
+  (stats device-backend-stats))
+
+(define (make-device-backend name compile execute #!key (stats #f))
+  "A device backend called name; see the record definition for compile,
+   execute and stats."
+  (unless (and (procedure? compile) (procedure? execute))
+    (error 'make-device-backend "compile and execute must be procedures" compile execute))
+  (unless (or (not stats) (procedure? stats))
+    (error 'make-device-backend "stats must be a procedure or #f" stats))
+  (%make-device-backend name compile execute stats))
+
+(define current-device-backend
+  (make-parameter #f (lambda (b)
+                       (unless (or (not b) (device-backend? b))
+                         (error 'current-device-backend "not a device backend" b))
+                       b)))
+
+(define (register-device-backend! b)
+  "Make b the device backend that runs the replay plans compiled from now
+   on.  Plans compiled earlier keep the backend they were compiled with.
+   Inside a parameterize of current-device-backend the change lasts only
+   until the parameterize exits."
+  (unless (device-backend? b)
+    (error 'register-device-backend! "not a device backend" b))
+  (current-device-backend b))
+
+(define (unregister-device-backend!)
+  "Let the host run the replay plans compiled from now on."
+  (current-device-backend #f))
 
 ;;;; ============================================================
 ;;;; Plan compilation

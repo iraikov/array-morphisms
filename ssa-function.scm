@@ -70,6 +70,7 @@
    ssa-function-name
    ssa-function-call
    ssa-function-specializations
+   ssa-function-specialization
    ssa-function-stats
    ssa-function-forget!)
 
@@ -447,6 +448,33 @@
     "The argument signatures of F's specializations, most recently used
      first: for each, a list of (name shape dtype)."
     (map spec-key (ssa-function-specs f)))
+
+  (define (ssa-function-specialization f bindings)
+    "A description of the specialization of F that a call with BINDINGS
+     would use, or #f when no call with these argument names, shapes and
+     dtypes has compiled one yet.  It does not change which
+     specialization is the most recently used.  The description is an
+     association list:
+       (program . p), the SSA program the call runs;
+       (arguments (name . cid) ...), the program constant bound to each
+          argument, or #f for an argument the program does not read;
+       (outputs (name . k) ...), each output's index k in the program's
+          outputs;
+       (gradients (name . g) ...), for each differentiated argument, the
+          index of its gradient in the program's outputs, or the zero
+          array returned for an argument that no gradient reaches;
+       (loss . name), the loss output, or #f."
+    (let* ((key (binding-key bindings))
+           (wrt-names (filter (ssa-function-wrt f) (map car key)))
+           (s (find (lambda (s) (and (equal? (spec-key s) key)
+                                     (equal? (spec-wrt-names s) wrt-names)))
+                    (ssa-function-specs f))))
+      (and s
+           `((program . ,(spec-program s))
+             (arguments . ,(spec-arg-cids s))
+             (outputs . ,(spec-outputs s))
+             (gradients . ,(spec-grads s))
+             (loss . ,(and (pair? wrt-names) (ssa-function-loss f)))))))
 
   (define (ssa-function-stats f)
     "One association list per specialization of F, most recently used

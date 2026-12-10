@@ -3905,6 +3905,66 @@
       (cdr (assq 'test-deferred (replay-plan-stats (car r)))))))
 
 ;;;; ============================================================
+;;;; Device backends
+;;;; ============================================================
+;;;; A device backend takes over a whole replay plan.  The mock backend
+;;;; below records what it is given when the plan is compiled and runs the
+;;;; plan on the host, counting its replays.
+
+(test-group "device backends"
+  (let* ((compiled '()) (calls 0)
+         (compile (lambda (prog plan pool)
+                    (set! compiled (cons (list prog plan pool) compiled))
+                    (vector plan pool)))
+         (execute (lambda (dp constants)
+                    (set! calls (+ calls 1))
+                    (execute-replay-plan (vector-ref dp 0) (vector-ref dp 1) constants)))
+         (be (make-device-backend 'test-device compile execute
+                                  stats: (lambda (dp) `((replays . ,calls)))))
+         (make (lambda () (morph-reduce 'sum (morph+ (s2-src 'f64 '(3 4) s2-val)
+                                                     (s2-src 'f64 '(4) s2-val))
+                                        '(1) #f)))
+         (plain (s2-run make))
+         (r (parameterize ((current-device-backend #f))
+              (register-device-backend! be)
+              (s2-run make)))
+         (prog (car r))
+         (stats (replay-plan-stats prog)))
+    (test "the plan is compiled for the device once" 1 (length compiled))
+    (test-assert "compile receives the program, its replay plan and the pool"
+      (let ((c (car compiled)))
+        (and (eq? (car c) prog)
+             (eq? (cadr c) (ssa-program-replay-plan prog))
+             (vector? (buffer-pool-buffers (caddr c))))))
+    (test "both replays run on the device" 2 calls)
+    (test-assert "the program holds the backend and its plan"
+      (eq? (car (ssa-program-device-plan prog)) be))
+    (test "the device replays agree with the host's" (caddr plain) (caddr r))
+    (test "the device statistics are in the plan statistics"
+      '((name . test-device) (replays . 2)) (cdr (assq 'device stats)))
+    (test "the registration ends with the parameterize" #f (current-device-backend))
+    (test-assert "a plan compiled without a device backend runs on the host"
+      (not (ssa-program-device-plan (car plain))))
+    (test-assert "a host plan has no device statistics"
+      (not (assq 'device (replay-plan-stats (car plain))))))
+
+  (let* ((calls 0)
+         (be (make-device-backend 'declining
+                                  (lambda (prog plan pool) #f)
+                                  (lambda (dp constants) (set! calls (+ calls 1)) #f)))
+         (r (parameterize ((current-device-backend be))
+              (s2-run (lambda () (morph* (s2-src 'f32 '(5) s2-val) (s2-src 'f32 '(5) s2-val)))))))
+    (test-assert "a backend that declines leaves the plan to the host"
+      (not (ssa-program-device-plan (car r))))
+    (test "the declined plan never reaches the backend's execute" 0 calls)
+    (test "the host replays agree with the trace" (cadr r) (caddr r)))
+
+  (test-error "make-device-backend wants procedures"
+    (make-device-backend 'bad 1 2))
+  (test-error "only device backends can be registered"
+    (parameterize ((current-device-backend #f)) (register-device-backend! 'not-a-backend))))
+
+;;;; ============================================================
 ;;;; Convolution segops
 ;;;;
 ;;;; The convolution bindings lower to seg-maps and seg-reduces read through

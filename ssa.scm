@@ -41,6 +41,7 @@
    ssa-program-constants ssa-program-morph-to-val
    ssa-program-bindings ssa-program-outputs ssa-program-n-params
    ssa-program-replay-plan ssa-program-fused?
+   ssa-program-output-specs ssa-program-device-plan
 
    ;; Compilation
    morphism-to-ssa
@@ -63,7 +64,7 @@
    ssa-realize/ctx
 
    ;; Replay plan ADTs
-   replay-ref?
+   replay-ref replay-ref?
    rr-val rr-const
    replay-instruction replay-instruction?
    ri-view
@@ -193,9 +194,11 @@
 ;;                   (by ssa-vjp, or by ssa-realize/ctx at the first trace)
 ;;   plan-notes    : alist of statistics returned by the plan finalizers of the
 ;;                   compiled replay plan (see segop-plan-add-finalizer!)
+;;   device-plan   : #f, or (backend . plan) when a device backend took over the
+;;                   replay plan (see make-device-backend)
 (define-record-type ssa-program
   (%make-ssa-program constants morph-to-val bindings outputs n-params
-                     replay-plan trace-info output-specs fused? plan-notes)
+                     replay-plan trace-info output-specs fused? plan-notes device-plan)
   ssa-program?
   (constants    ssa-program-constants)
   (morph-to-val ssa-program-morph-to-val)
@@ -206,12 +209,13 @@
   (trace-info   ssa-program-trace-info ssa-program-trace-info-set!)
   (output-specs ssa-program-output-specs ssa-program-output-specs-set!)
   (fused?       ssa-program-fused? ssa-program-fused?-set!)
-  (plan-notes   ssa-program-plan-notes ssa-program-plan-notes-set!))
+  (plan-notes   ssa-program-plan-notes ssa-program-plan-notes-set!)
+  (device-plan  ssa-program-device-plan ssa-program-device-plan-set!))
 
 (define (make-ssa-program constants morph-to-val bindings outputs n-params
                           replay-plan trace-info output-specs #!optional (fused? #f))
   (%make-ssa-program constants morph-to-val bindings outputs n-params
-                     replay-plan trace-info output-specs fused? '()))
+                     replay-plan trace-info output-specs fused? '() #f))
 
 
 ;;; ============================================================
@@ -3508,11 +3512,18 @@
        ;; available).  The trace arrays are not needed once the plan exists.
        (unless (ssa-program-replay-plan prog)
          (ssa-program-replay-plan-set! prog (compile-replay-plan prog ctx))
-         (ssa-program-trace-info-set! prog #f))
+         (ssa-program-trace-info-set! prog #f)
+         (let* ((b  (current-device-backend))
+                (dp (and b ((device-backend-compile b) prog (ssa-program-replay-plan prog)
+                                                       (morphism-context-pool ctx)))))
+           (ssa-program-device-plan-set! prog (and dp (cons b dp)))))
        ;; Execute the pre-compiled plan directly
        (let* ((plan  (ssa-program-replay-plan prog))
               (pool  (morphism-context-pool ctx))
-              (vals  (execute-replay-plan plan pool constants))
+              (dev   (ssa-program-device-plan prog))
+              (vals  (if dev
+                         ((device-backend-execute (car dev)) (cdr dev) constants)
+                         (execute-replay-plan plan pool constants)))
               ;; output-specs pre-computed by compile-replay-plan: list of
               ;; (integer | (pos . buffer) | concrete-array) -- no hash-table
               ;; rebuild per step.
@@ -3546,6 +3557,16 @@
                  (loop (cdr bs) (+ i 1) native (+ host 1))))
             (else (loop (cdr bs) (+ i 1) native host)))))
 
+
+  ;; The (device . alist) entry of replay-plan-stats, or none.
+  (define (device-plan-stats prog)
+    (let ((dev (ssa-program-device-plan prog)))
+      (if (not dev)
+          '()
+          (let ((stats (device-backend-stats (car dev))))
+            `((device (name . ,(device-backend-name (car dev)))
+                      ,@(if stats (stats (cdr dev)) '())))))))
+
   (define (replay-plan-stats prog)
     "Return alist with:
        (counts . alist-of-tag.count)
@@ -3557,7 +3578,9 @@
        (conv-scratch-bytes . n), the size of the image-column buffers the
           plan's convolutions share
      followed by the entries the plan finalizers returned (see
-     segop-plan-add-finalizer!)"
+     segop-plan-add-finalizer!), and, when a device backend runs the plan,
+     (device . alist) with the backend's name under name and its own
+     statistics"
     (let ((plan (ssa-program-replay-plan prog)))
       (if (not plan)
           '()
@@ -3588,7 +3611,8 @@
               (ri-reduce-specs . ,(reverse (stack->list reduce-specs)))
               (fused . ,(fused-placement plan (ssa-program-bindings prog)))
               (conv-scratch-bytes . ,(conv-scratch-bytes scratch))
-              ,@(or (ssa-program-plan-notes prog) '())))))
+              ,@(or (ssa-program-plan-notes prog) '())
+              ,@(device-plan-stats prog)))))
 
     )
 

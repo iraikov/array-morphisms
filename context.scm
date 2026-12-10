@@ -44,6 +44,8 @@
    morphism-context-pool
    buffer-pool-assignment
    buffer-pool-buffers
+   buffer-pool-dtypes
+   buffer-pool-sizes
    context-alloc->pool-idx
 
    ;; Stable identity (GC-safe gensym, for use as hash table key)

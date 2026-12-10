@@ -550,6 +550,31 @@
       (test-assert "so that they can be bound separately later"
         (close? (out o 'y) '(10.0 18.0))))))
 
+(test-group "SSA functions: describing a specialization"
+  (let* ((f (make-ssa-function net-build wrt: '(w b) loss: 'loss))
+         (a (net-args 0)))
+    (test "no specialization before the first call" #f (ssa-function-specialization f a))
+    (let-values (((o g) (ssa-function-call f a)))
+      (let* ((d (ssa-function-specialization f a))
+             (prog (cdr (assq 'program d)))
+             (constants (ssa-program-constants prog))
+             (outputs (ssa-program-outputs prog)))
+        (test-assert "every bound argument is a program constant"
+          (every (lambda (e) (or (not (cdr e)) (hash-table-exists? constants (cdr e))))
+                 (cdr (assq 'arguments d))))
+        (test "the outputs and gradients are named as the call returns them"
+          (list (map car o) (map car g))
+          (list (map car (cdr (assq 'outputs d))) (map car (cdr (assq 'gradients d)))))
+        (test "the loss" 'loss (cdr (assq 'loss d)))
+        (test-assert "positions index the program's outputs"
+          (every (lambda (e) (and (integer? (cdr e)) (< (cdr e) (length outputs))))
+                 (append (cdr (assq 'outputs d)) (cdr (assq 'gradients d)))))
+        (test-assert "the description does not reorder the specializations"
+          (let ((other (map (lambda (e) (cons (car e) (arr (seq 4 1.0 0.0) '(2 2))))
+                            `((x) (w) (b)))))
+            (and (not (ssa-function-specialization f other))
+                 (eq? prog (cdr (assq 'program (ssa-function-specialization f a)))))))))))
+
 (test-group "SSA functions: unused arguments"
   (let ((f (make-ssa-function (lambda (args) `((y . ,(am:var-exp (arg args 'x))))))))
     (ssa-function-call f `((x . ,(arr '(1.0) '(1))) (unread . ,(arr '(2.0) '(1)))))
