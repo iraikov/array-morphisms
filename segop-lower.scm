@@ -2291,6 +2291,8 @@
 ;;;                     y[row, co] = b[co] + sum of x[n, c, ih, iw] * wt[fan, co]
 ;;;   conv-bwd-weights  seg-reduce over (C KH KW CO ; N OH OW):
 ;;;                     dwt[fan, co] = sum of g[row, co] * x[n, c, ih, iw]
+;;;   conv-bwd-weights-t the same sum, written transposed:
+;;;                     dw[co, fan] = sum of g[row, co] * x[n, c, ih, iw]
 ;;;   conv-bwd-data     seg-reduce over (N C H W ; KH KW CO):
 ;;;                     dx[n, c, h, w] = sum of g[row, co] * wt[fan, co]
 ;;;
@@ -2393,11 +2395,14 @@
                    (dims-map 3))
              (exprs-map (conv-row g '(dim 0) '(dim 1) '(dim 2)) '(dim 3))
              '(mul (in 0) (in 1)) contraction '(add (reduced) (in 2))))
-      ((conv-bwd-weights)
+      ((conv-bwd-weights conv-bwd-weights-t)
        (list (vector C KH KW CO N OH OW) 3
              (list (exprs-map (conv-row g '(dim 4) '(dim 5) '(dim 6)) '(dim 3))
                    (conv-image-read g 4 0 5 1 6 2))
-             (exprs-map (conv-fan g '(dim 0) '(dim 1) '(dim 2)) '(dim 3))
+             (let ((fan (conv-fan g '(dim 0) '(dim 1) '(dim 2))))
+               (if (eq? (conv-geom-kind g) 'conv-bwd-weights)
+                   (exprs-map fan '(dim 3))
+                   (exprs-map '(dim 3) fan)))
              '(mul (in 0) (in 1)) contraction #f))
       ((conv-bwd-data)
        (list (vector N C H W KH KW CO) 3
@@ -2424,7 +2429,8 @@
 
 ;; The geometry of a convolution binding with op op and meta meta, whose
 ;; inputs had the trace-time shapes in-shapes and whose output has shape
-;; out-shape.
+;; out-shape.  A conv2d-bwd-weights binding with (transposed? . #t) in its
+;; meta is of kind conv-bwd-weights-t.
 (define (conv-binding-geom op meta in-shapes out-shape)
   (let* ((pair  (lambda (key) (cdr (assq key meta))))
          (ks (pair 'kernel-size)) (st (pair 'stride)) (pd (pair 'padding))
@@ -2432,10 +2438,14 @@
          (layout (let ((p (assq 'layout meta))) (if (and p (eq? (cdr p) 'nhwc)) 'nhwc 'nchw)))
          (kind (case op
                  ((im2col) 'im2col) ((col2im) 'col2im) ((conv2d-fwd) 'conv-fwd)
-                 ((conv2d-bwd-data) 'conv-bwd-data) ((conv2d-bwd-weights) 'conv-bwd-weights)))
+                 ((conv2d-bwd-data) 'conv-bwd-data)
+                 ((conv2d-bwd-weights)
+                  (if (let ((p (assq 'transposed? meta))) (and p (cdr p)))
+                      'conv-bwd-weights-t
+                      'conv-bwd-weights))))
          (image (case kind
                   ((im2col conv-fwd) (car in-shapes))
-                  ((conv-bwd-weights) (cadr in-shapes))
+                  ((conv-bwd-weights conv-bwd-weights-t) (cadr in-shapes))
                   (else out-shape)))
          (rank (vector-length image))
          (nhwc? (and (= rank 4) (eq? layout 'nhwc)))
@@ -2445,7 +2455,7 @@
          (KH (car ks)) (KW (cadr ks)) (SH (car st)) (SW (cadr st)) (PH (car pd)) (PW (cadr pd))
          (CO (case kind
                ((conv-fwd) (vector-ref out-shape 1))
-               ((conv-bwd-data conv-bwd-weights) (vector-ref (car in-shapes) 1))
+               ((conv-bwd-data conv-bwd-weights conv-bwd-weights-t) (vector-ref (car in-shapes) 1))
                (else 0))))
     (make-conv-geom kind (if nhwc? 'nhwc 'nchw) rank
                     (if (= rank 4) (vector-ref image 0) 1) (dim 1 3 0) H W KH KW SH SW PH PW
@@ -2535,7 +2545,8 @@
          (case kind
            ((im2col) (and (= (length ins) 1) (image-geom (car ins) 0)))
            ((conv-fwd) (and (= (length ins) 3) (image-geom (car ins) (ext 3))))
-           ((conv-bwd-weights) (and (= (length ins) 2) (image-geom (cadr ins) (ext 3))))
+           ((conv-bwd-weights conv-bwd-weights-t)
+            (and (= (length ins) 2) (image-geom (cadr ins) (ext 3))))
            ((col2im) (and (= (length ins) 1) (window-geom (car ins) 0)))
            ((conv-bwd-data) (and (= (length ins) 2) (window-geom (car ins) (ext 6))))
            (else #f)))))
@@ -2582,7 +2593,10 @@
   (let ((kinds (cases segop sg
                  (seg-map (space ins outs bodies fallback) '(im2col))
                  (seg-reduce (space nred ins results map-outs fallback)
-                   (case nred ((2) '(col2im)) ((3) '(conv-fwd conv-bwd-weights conv-bwd-data)) (else '())))
+                   (case nred
+                     ((2) '(col2im))
+                     ((3) '(conv-fwd conv-bwd-weights conv-bwd-weights-t conv-bwd-data))
+                     (else '())))
                  (else '()))))
     (any (lambda (kind)
            (let ((g (read-conv-geom kind sg)))
@@ -2592,7 +2606,7 @@
 ;; The number of elements of the image-column scratch buffer that
 ;; convolution g needs, 0 for im2col and col2im.
 (define (conv-scratch-size g)
-  (if (memq (conv-geom-kind g) '(conv-fwd conv-bwd-data conv-bwd-weights))
+  (if (memq (conv-geom-kind g) '(conv-fwd conv-bwd-data conv-bwd-weights conv-bwd-weights-t))
       (* (conv-geom-N g) (conv-geom-OH g) (conv-geom-OW g)
          (conv-geom-C g) (conv-geom-KH g) (conv-geom-KW g))
       0))
@@ -2702,16 +2716,19 @@
                           (if (blas?)
                               (fast buf shape gd g-shape wt N C H W KH KW SH SW PH PW OH OW CO dtype (scratch))
                               (slow buf shape gd g-shape wt N C H W KH KW SH SW PH PW OH OW CO dtype)))))))
-             ((conv-bwd-weights)
+             ((conv-bwd-weights conv-bwd-weights-t)
               (let ((fast (if nhwc? execute-conv-bwd-weights-nhwc-blas execute-conv-bwd-weights-blas))
                     (slow (if nhwc? execute-conv-bwd-weights-nhwc execute-conv-bwd-weights-nchw))
-                    (g-shape (segop-operand-shape (car ins))))
+                    (g-shape (segop-operand-shape (car ins)))
+                    (t? (eq? (conv-geom-kind g) 'conv-bwd-weights-t)))
                 (cons 'segop/conv-bwd-weights
                       (lambda (deref buf)
                         (let ((gd (data deref 0)) (src (data deref 1)))
                           (if (blas?)
-                              (fast buf shape gd g-shape src N C H W KH KW SH SW PH PW OH OW CO dtype (scratch))
-                              (slow buf shape gd g-shape src N C H W KH KW SH SW PH PW OH OW CO dtype)))))))
+                              (fast buf shape gd g-shape src N C H W KH KW SH SW PH PW OH OW CO dtype (scratch)
+                                    transposed?: t?)
+                              (slow buf shape gd g-shape src N C H W KH KW SH SW PH PW OH OW CO dtype
+                                    transposed?: t?)))))))
              (else #f))))))
 
 ;;; ------------------------------------------------------------

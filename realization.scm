@@ -2721,7 +2721,52 @@
            ))
         (else (error "execute-conv-bwd-data-nhwc: unsupported dtype" dtype)))))
 
+  ;; Writes the matrix transpose of src, of rows x cols elements of dtype,
+  ;; into dst, which is then cols x rows.
+  (define (%transpose-into! dst src rows cols dtype)
+    (case dtype
+      ((f32) (for-range (i rows)
+               (for-range (j cols)
+                 (f32vector-set! dst (+ (* j rows) i) (f32vector-ref src (+ (* i cols) j))))))
+      ((f64) (for-range (i rows)
+               (for-range (j cols)
+                 (f64vector-set! dst (+ (* j rows) i) (f64vector-ref src (+ (* i cols) j))))))
+      (else (error "%transpose-into!: unsupported dtype" dtype))))
+
+  ;; Runs the weight-gradient executor exec, which writes dwt[fan_in, out_ch],
+  ;; so that dw-buf receives dw[out_ch, fan_in] instead: exec writes a
+  ;; temporary buffer, which is then transposed into dw-buf.
+  (define (%conv-bwd-weights-transposed exec dw-buf wt-shape g-data g-shape src-data
+                                        N C H W KH KW SH SW PH PW OH OW out-ch dtype)
+    (let* ((fan-in (* C KH KW))
+           (tmp    (allocate-typed-vector dtype (* fan-in out-ch))))
+      (exec tmp (vector fan-in out-ch) g-data g-shape src-data
+            N C H W KH KW SH SW PH PW OH OW out-ch dtype)
+      (%transpose-into! dw-buf tmp fan-in out-ch dtype)))
+
   (define (execute-conv-bwd-weights-nchw dwt-buf wt-shape g-data g-shape src-data
+                                           N C H W KH KW SH SW PH PW OH OW out-ch dtype
+                                           #!key (transposed? #f))
+    "Backward w.r.t. WT for NCHW without BLAS: dwt[fan_in, out_ch], or
+    dw[out_ch, fan_in] when transposed? is true."
+    (if transposed?
+        (%conv-bwd-weights-transposed %execute-conv-bwd-weights-nchw dwt-buf wt-shape g-data g-shape
+                                      src-data N C H W KH KW SH SW PH PW OH OW out-ch dtype)
+        (%execute-conv-bwd-weights-nchw dwt-buf wt-shape g-data g-shape src-data
+                                        N C H W KH KW SH SW PH PW OH OW out-ch dtype)))
+
+  (define (execute-conv-bwd-weights-nhwc dwt-buf wt-shape g-data g-shape src-data
+                                           N C H W KH KW SH SW PH PW OH OW out-ch dtype
+                                           #!key (transposed? #f))
+    "Backward w.r.t. WT for NHWC without BLAS: dwt[fan_in, out_ch], or
+    dw[out_ch, fan_in] when transposed? is true."
+    (if transposed?
+        (%conv-bwd-weights-transposed %execute-conv-bwd-weights-nhwc dwt-buf wt-shape g-data g-shape
+                                      src-data N C H W KH KW SH SW PH PW OH OW out-ch dtype)
+        (%execute-conv-bwd-weights-nhwc dwt-buf wt-shape g-data g-shape src-data
+                                        N C H W KH KW SH SW PH PW OH OW out-ch dtype)))
+
+  (define (%execute-conv-bwd-weights-nchw dwt-buf wt-shape g-data g-shape src-data
                                            N C H W KH KW SH SW PH PW OH OW out-ch dtype)
     "Backward w.r.t. WT for NCHW: dwt[col_idx,co] += g[m,co]*src_val.
     src_val hoisted above co loop; dwt and g writes/reads are stride-1."
@@ -2778,7 +2823,7 @@
            ))
         (else (error "execute-conv-bwd-weights-nchw: unsupported dtype" dtype)))))
 
-  (define (execute-conv-bwd-weights-nhwc dwt-buf wt-shape g-data g-shape src-data
+  (define (%execute-conv-bwd-weights-nhwc dwt-buf wt-shape g-data g-shape src-data
                                            N C H W KH KW SH SW PH PW OH OW out-ch dtype)
     "Backward w.r.t. WT for NHWC: dwt[col_idx,co] += g[m,co]*src[n,ih,iw,c]."
     (let* ((H*W*C  (* H W C))
@@ -2954,46 +2999,65 @@
                                      0.0 col)
             (execute-col2im-nhwc-mr dx-buf x-shape col (vector M fan-in) KH KW SH SW PH PW dtype)))))
 
+  ;; The weight gradient from the image columns col[M, fan_in] and the
+  ;; output gradient g[M, out_ch] by one BLAS gemm: dwt[fan_in, out_ch] =
+  ;; col^T @ g, or dw[out_ch, fan_in] = g^T @ col when transposed? is true.
+  ;; Both orders sum the same products over M.
+  (define (%conv-bwd-weights-gemm be dtype dwt-buf col g-data fan-in out-ch M transposed?)
+    (if transposed?
+        (%conv-blas-gemm-strided be dtype out-ch fan-in M
+                                 1.0 g-data out-ch 'trans
+                                 col fan-in 'no-trans
+                                 0.0 dwt-buf)
+        (%conv-blas-gemm-strided be dtype fan-in out-ch M
+                                 1.0 col fan-in 'trans
+                                 g-data out-ch 'no-trans
+                                 0.0 dwt-buf)))
+
   (define (execute-conv-bwd-weights-blas dwt-buf wt-shape g-data g-shape src-data
                                            N C H W KH KW SH SW PH PW OH OW out-ch dtype
-                                           #!optional (pre-col #f))
-    "Backward w.r.t. WT via im2col-mr + single BLAS gemm (col^T @ g).
-     col[M, fan_in] = im2col-mr(src);  dwt[fan_in, out_ch] = col^T @ g[M, out_ch].
-     When dtype is f32 and the backend provides a conv-bwd-weights-im2col-f32
-     hot-kernel, that single C call is used instead."
+                                           #!optional (pre-col #f) #!key (transposed? #f))
+    "Backward w.r.t. WT via im2col-mr + single BLAS gemm.
+     col[M, fan_in] = im2col-mr(src);  dwt[fan_in, out_ch] = col^T @ g[M, out_ch],
+     or dw[out_ch, fan_in] = g^T @ col when transposed? is true.
+     When dtype is f32 and the backend provides the hot-kernel for that
+     order (conv-bwd-weights-im2col-f32 or conv-bwd-weights-t-im2col-f32),
+     that single call is used instead."
     (let* ((fan-in (* C KH KW))
            (M      (* N OH OW))
            (col    (or pre-col (allocate-typed-vector dtype (* M fan-in))))
            (be     (active-blas-backend))
-           (hook   (and (eq? dtype 'f32) (blas-backend-conv-bwd-weights-im2col-f32 be))))
+           (hook   (and (eq? dtype 'f32)
+                        (if transposed?
+                            (blas-backend-conv-bwd-weights-t-im2col-f32 be)
+                            (blas-backend-conv-bwd-weights-im2col-f32 be)))))
       (if hook
           (hook dwt-buf col src-data g-data fan-in out-ch M N C H W KH KW SH SW PH PW OH OW)
           (begin
             (execute-im2col-batched-mr col src-data N C H W KH KW SH SW PH PW OH OW dtype)
-            (%conv-blas-gemm-strided be dtype fan-in out-ch M
-                                     1.0 col fan-in 'trans
-                                     g-data out-ch 'no-trans
-                                     0.0 dwt-buf)))))
+            (%conv-bwd-weights-gemm be dtype dwt-buf col g-data fan-in out-ch M transposed?)))))
 
   (define (execute-conv-bwd-weights-nhwc-blas dwt-buf wt-shape g-data g-shape src-data
                                                N C H W KH KW SH SW PH PW OH OW out-ch dtype
-                                               #!optional (pre-col #f))
-    "Backward w.r.t. WT via im2col-nhwc-mr + single BLAS gemm (col^T @ g) (NHWC input).
-    When dtype is f32 and the backend provides a conv-bwd-weights-nhwc-im2col-f32
-    hot-kernel, that single C call is used instead."
+                                               #!optional (pre-col #f) #!key (transposed? #f))
+    "Backward w.r.t. WT via im2col-nhwc-mr + single BLAS gemm (NHWC input):
+    dwt[fan_in, out_ch] = col^T @ g, or dw[out_ch, fan_in] = g^T @ col when
+    transposed? is true.  When dtype is f32 and the backend provides the
+    hot-kernel for that order (conv-bwd-weights-nhwc-im2col-f32 or
+    conv-bwd-weights-t-nhwc-im2col-f32), that single call is used instead."
     (let* ((fan-in (* C KH KW))
            (M      (* N OH OW))
            (col    (or pre-col (allocate-typed-vector dtype (* M fan-in))))
            (be     (active-blas-backend))
-           (hook   (and (eq? dtype 'f32) (blas-backend-conv-bwd-weights-nhwc-im2col-f32 be))))
+           (hook   (and (eq? dtype 'f32)
+                        (if transposed?
+                            (blas-backend-conv-bwd-weights-t-nhwc-im2col-f32 be)
+                            (blas-backend-conv-bwd-weights-nhwc-im2col-f32 be)))))
       (if hook
           (hook dwt-buf col src-data g-data fan-in out-ch M N C H W KH KW SH SW PH PW OH OW)
           (begin
             (execute-im2col-nhwc-mr col src-data N C H W KH KW SH SW PH PW OH OW dtype)
-            (%conv-blas-gemm-strided be dtype fan-in out-ch M
-                                     1.0 col fan-in 'trans
-                                     g-data out-ch 'no-trans
-                                     0.0 dwt-buf)))))
+            (%conv-bwd-weights-gemm be dtype dwt-buf col g-data fan-in out-ch M transposed?)))))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Reduction Morphism Execution

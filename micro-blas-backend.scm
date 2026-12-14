@@ -217,6 +217,9 @@
   ;;;
   ;;; conv-bwd-weights: dwt col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW
   ;;;   im2col(src->col), dwt = col^T @ g.
+  ;;;
+  ;;; conv-bwd-weights-t: the same arguments; im2col(src->col), dw = g^T @ col,
+  ;;;   which is dw[out_ch, fan_in], the transpose of dwt.
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
   (define (%mb-conv-fwd-im2col-f32 out bias col src wt M N K out-ch Nbatch C H W KH KW SH SW PH PW OH OW)
@@ -241,6 +244,14 @@
                        g out-ch 'no-trans
                        0.0 dwt))
 
+  (define (%mb-conv-bwd-weights-t-im2col-f32 dw col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW)
+    ;; col[M, fan_in] = im2col(src); dw[out_ch, fan_in] = g^T * col.
+    (%c-im2col-batched-mr-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
+    (%mb-sgemm-strided out-ch fan-in M
+                       1.0 g out-ch 'trans
+                       col fan-in 'no-trans
+                       0.0 dw))
+
   ;; NHWC counterparts: identical structure to the NCHW hooks above, but the
   ;; im2col/col2im step reads/writes src/dx in NHWC layout [N,H,W,C].
 
@@ -262,6 +273,13 @@
                        1.0 col fan-in 'trans
                        g out-ch 'no-trans
                        0.0 dwt))
+
+  (define (%mb-conv-bwd-weights-t-nhwc-im2col-f32 dw col src g fan-in out-ch M Nbatch C H W KH KW SH SW PH PW OH OW)
+    (%c-im2col-batched-nhwc-f32 col src Nbatch C H W KH KW SH SW PH PW OH OW)
+    (%mb-sgemm-strided out-ch fan-in M
+                       1.0 g out-ch 'trans
+                       col fan-in 'no-trans
+                       0.0 dw))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Public Constructor
@@ -294,6 +312,8 @@
      %mb-conv-bwd-data-nhwc-im2col-f32
      %mb-conv-bwd-weights-nhwc-im2col-f32
      %mb-dgemm-offset   %mb-sgemm-offset    ; gemm-offset-f64   gemm-offset-f32
-     %mb-ddot-offset    %mb-sdot-offset))   ; dot-offset-f64    dot-offset-f32
+     %mb-ddot-offset    %mb-sdot-offset     ; dot-offset-f64    dot-offset-f32
+     %mb-conv-bwd-weights-t-im2col-f32
+     %mb-conv-bwd-weights-t-nhwc-im2col-f32))
 
 ) ;; end module array-morphisms-micro-blas-backend

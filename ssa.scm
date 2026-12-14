@@ -58,6 +58,7 @@
 
    ;; VJP
    ssa-vjp
+   ssa-row-major-outputs
 
    ;; Execution
    ssa-realize
@@ -1560,6 +1561,127 @@
 
 
 ;;; ============================================================
+;;; Row-major gradient outputs
+;;;
+;;; A layer that multiplies by the transpose of its weights, as in
+;;; x @ transpose(W), receives the weight gradient as the transpose of a
+;;; row-major result: transpose(matmul(transpose(x), g)) for a matrix
+;;; product, transpose(conv2d-bwd-weights(g, x)) for a convolution.  A
+;;; program output that is such a view is copied into row-major order by
+;;; every replay call.  The pass below makes the producer write the output
+;;; in row-major order instead:
+;;;
+;;;   transpose(matmul(P, Q))             =>  matmul(Q^T, P^T)
+;;;   transpose(conv2d-bwd-weights(g, x))  =>  conv2d-bwd-weights(g, x)
+;;;                                           with meta (transposed? . #t)
+;;;
+;;; Q^T is the source of Q when Q is itself a matrix transpose, and a new
+;;; transpose view of Q otherwise.  Each element of the result is the same
+;;; sum of the same products, taken in the same order, so the values are
+;;; those of the transposed product.
+;;; ============================================================
+
+;; When true (the default), ssa-vjp makes the outputs described above
+;; row-major.  Setting it to #f keeps them as transposed views, which tests
+;; use as the reference.
+(define ssa-row-major-outputs (make-parameter #t))
+
+(define (matrix-transpose-binding? b)
+  (and (eq? (ssa-binding-op b) 'transpose)
+       (equal? (cdr (assq 'perm (ssa-binding-meta b))) '(1 0))))
+
+(define (row-major-outputs-pass constants bindings outputs)
+  "The list bindings, in which every output that is the matrix transpose
+   of a matmul or conv2d-bwd-weights binding with no other use is computed
+   in row-major order by a binding of the same name.  The product that the
+   transpose read is removed, and so are the transpose views that only the
+   product read.  constants is the program's table of constants, outputs
+   its list of output values."
+  (let ((by-name (make-hash-table eq?))
+        (uses    (make-hash-table eq?))
+        (replace (make-hash-table eq?))  ; name -> list of bindings in its place
+        (dropped (make-hash-table eq?)))
+    (define (use! v k)
+      (when (ssa-binding-ref? v)
+        (hash-table-set! uses (ssa-value-id v)
+                         (+ k (hash-table-ref/default uses (ssa-value-id v) 0)))))
+    (define (producer v)
+      (and (ssa-binding-ref? v) (hash-table-ref/default by-name (ssa-value-id v) #f)))
+    (define (n-uses b) (hash-table-ref/default uses (ssa-binding-name b) 0))
+    (define (shape+dtype v)
+      (let ((p (producer v)))
+        (if p
+            (cons (ssa-binding-shape p) (ssa-binding-dtype p))
+            (let ((m (hash-table-ref constants (ssa-value-id v))))
+              (cons (morph-shape m) (morph-dtype m))))))
+    (define (rank2? v) (= (vector-length (car (shape+dtype v))) 2))
+    ;; The matrix transpose of value v: the source of a transpose view, or
+    ;; a new view, pushed onto the box new.
+    (define (transposed v new)
+      (let ((p (producer v)))
+        (if (and p (matrix-transpose-binding? p))
+            (car (ssa-binding-inputs p))
+            (let* ((sd (shape+dtype v))
+                   (s  (car sd))
+                   (b  (make-ssa-binding (gensym 'adj-) 'transpose (list v)
+                                         (vector (vector-ref s 1) (vector-ref s 0))
+                                         (cdr sd) (list (cons 'perm '(1 0))))))
+              (set-car! new (cons b (car new)))
+              (binding-ref (ssa-binding-name b))))))
+    ;; Removes product m, whose one use was replaced, and the transpose
+    ;; views that m alone read.
+    (define (drop-product! m)
+      (hash-table-set! dropped (ssa-binding-name m) #t)
+      (for-each (lambda (v)
+                  (use! v -1)
+                  (let ((p (producer v)))
+                    (when (and p (matrix-transpose-binding? p) (zero? (n-uses p)))
+                      (hash-table-set! dropped (ssa-binding-name p) #t)
+                      (use! (car (ssa-binding-inputs p)) -1))))
+                (ssa-binding-inputs m)))
+    (define (rewrite! t)
+      (let* ((m    (producer (car (ssa-binding-inputs t))))
+             (op   (and m (ssa-binding-op m)))
+             (meta (and m (ssa-binding-meta m))))
+        (when (and m (= (n-uses m) 1)
+                   (or (and (eq? op 'matmul) (every rank2? (ssa-binding-inputs m)))
+                       (and (eq? op 'conv2d-bwd-weights) (not (assq 'transposed? meta)))))
+          (let* ((new (list '()))
+                 (t2  (if (eq? op 'matmul)
+                          (let* ((pq (ssa-binding-inputs m))
+                                 (qt (transposed (cadr pq) new))
+                                 (pt (transposed (car pq) new)))
+                            (make-ssa-binding (ssa-binding-name t) 'matmul (list qt pt)
+                                              (ssa-binding-shape t) (ssa-binding-dtype t) meta))
+                          (make-ssa-binding (ssa-binding-name t) op (ssa-binding-inputs m)
+                                            (ssa-binding-shape t) (ssa-binding-dtype t)
+                                            (cons (cons 'transposed? #t) meta)))))
+            (for-each (lambda (v) (use! v 1)) (ssa-binding-inputs t2))
+            (for-each (lambda (b) (for-each (lambda (v) (use! v 1)) (ssa-binding-inputs b)))
+                      (car new))
+            (use! (car (ssa-binding-inputs t)) -1)
+            (drop-product! m)
+            (hash-table-set! replace (ssa-binding-name t) (reverse (cons t2 (car new))))))))
+    (for-each (lambda (b)
+                (hash-table-set! by-name (ssa-binding-name b) b)
+                (for-each (lambda (v) (use! v 1)) (ssa-binding-inputs b)))
+              bindings)
+    (for-each (lambda (v) (use! v 1)) outputs)
+    (for-each (lambda (v)
+                (let ((t (producer v)))
+                  (when (and t (matrix-transpose-binding? t)
+                             (not (hash-table-ref/default replace (ssa-binding-name t) #f)))
+                    (rewrite! t))))
+              outputs)
+    (append-map (lambda (b)
+                  (let ((name (ssa-binding-name b)))
+                    (cond ((hash-table-ref/default dropped name #f) '())
+                          ((hash-table-ref/default replace name #f))
+                          (else (list b)))))
+                bindings)))
+
+
+;;; ============================================================
 ;;; Phase 2: ssa-vjp
 ;;;
 ;;; Symbolic reverse-mode AD over SSA bindings.
@@ -2497,7 +2619,10 @@
            (all-outputs  (append (if loss-out-val (list loss-out-val) '())
                                  grad-vals
                                  extra-outputs))
-           (all-bindings (append fwd-bindings (reverse (stack->list bwd-bindings-stack)))))
+           (all-bindings (let ((bs (append fwd-bindings (reverse (stack->list bwd-bindings-stack)))))
+                           (if (ssa-row-major-outputs)
+                               (row-major-outputs-pass (ssa-program-constants fwd-prog) bs all-outputs)
+                               bs))))
       ;; Fuse the joint forward+backward program.  Fusion crosses the AD
       ;; boundary: backward element-wise bindings are fused under the same
       ;; rules as forward ones.
@@ -2727,7 +2852,8 @@
                                           '(0 2 1))))
           (col2im-morph g-col-3d x-shape kernel-size stride padding layout: layout)))
 
-       ;; conv2d-bwd-weights: reference: col^T @ g
+       ;; conv2d-bwd-weights: reference: col^T @ g, or g^T @ col with
+       ;; (transposed? . #t), which writes the gradient as [out_ch, fan_in]
        ((eq? op 'conv2d-bwd-weights)
         (let* ((kernel-size (cdr (assq 'kernel-size meta)))
                (stride      (cdr (assq 'stride meta)))
@@ -2744,10 +2870,12 @@
                ;; col is [N, fan_in, OH_OW]; transpose before flattening to
                ;; the matmul-ready [N*OH_OW, fan_in].
                (col-r (morph-reshape (morph-transpose col '(0 2 1)) (vector (* N ohow) fi)))
-               ;; col-r [N*OH_OW, fan_in] -> col-t [fan_in, N*OH_OW]
-               (col-t (morph-transpose col-r '(1 0))))
-          ;; col-t [fan_in, N*OH_OW] @ g [N*OH_OW, out_ch] = dwt [fan_in, out_ch]
-          (morph-matmul col-t g-m)))
+               (transposed? (let ((p (assq 'transposed? meta))) (and p (cdr p)))))
+          (if transposed?
+              ;; g^T [out_ch, N*OH_OW] @ col-r [N*OH_OW, fan_in] = dw [out_ch, fan_in]
+              (morph-matmul (morph-transpose g-m '(1 0)) col-r)
+              ;; col-t [fan_in, N*OH_OW] @ g [N*OH_OW, out_ch] = dwt [fan_in, out_ch]
+              (morph-matmul (morph-transpose col-r '(1 0)) g-m))))
 
        (else
         (error "rebuild-morphism: unknown op" op)))))

@@ -71,6 +71,8 @@
    blas-backend-gemm-offset-f32
    blas-backend-dot-offset-f64
    blas-backend-dot-offset-f32
+   blas-backend-conv-bwd-weights-t-im2col-f32
+   blas-backend-conv-bwd-weights-t-nhwc-im2col-f32
 
    ;; Backend registration and inspection
    register-blas-backend!
@@ -181,7 +183,9 @@
                         conv-fwd-nhwc-im2col-f32 conv-bwd-data-nhwc-im2col-f32
                         conv-bwd-weights-nhwc-im2col-f32
                         gemm-offset-f64 gemm-offset-f32
-                        dot-offset-f64 dot-offset-f32)
+                        dot-offset-f64 dot-offset-f32
+                        conv-bwd-weights-t-im2col-f32
+                        conv-bwd-weights-t-nhwc-im2col-f32)
     blas-backend?
     (name              blas-backend-name)     ; symbol: backend identity
     (gemm-f64          blas-backend-gemm-f64) ; (M N K alpha data-A data-B beta data-C) -> void, or #f
@@ -213,7 +217,11 @@
     (gemm-offset-f64   blas-backend-gemm-offset-f64)
     (gemm-offset-f32   blas-backend-gemm-offset-f32)
     (dot-offset-f64    blas-backend-dot-offset-f64)
-    (dot-offset-f32    blas-backend-dot-offset-f32))
+    (dot-offset-f32    blas-backend-dot-offset-f32)
+    ;; The weight-gradient hooks above with the result transposed: same
+    ;; arguments, but they write dw[out_ch, fan_in] = g^T @ col.
+    (conv-bwd-weights-t-im2col-f32      blas-backend-conv-bwd-weights-t-im2col-f32)
+    (conv-bwd-weights-t-nhwc-im2col-f32 blas-backend-conv-bwd-weights-t-nhwc-im2col-f32))
 
   (define (make-blas-backend name
                              gemm-f64 gemm-f32 gemm-strided-f64 gemm-strided-f32
@@ -223,10 +231,12 @@
                              conv-fwd-nhwc-im2col-f32 conv-bwd-data-nhwc-im2col-f32
                              conv-bwd-weights-nhwc-im2col-f32
                              #!optional (gemm-offset-f64 #f) (gemm-offset-f32 #f)
-                             (dot-offset-f64 #f) (dot-offset-f32 #f))
+                             (dot-offset-f64 #f) (dot-offset-f32 #f)
+                             (conv-bwd-weights-t-im2col-f32 #f)
+                             (conv-bwd-weights-t-nhwc-im2col-f32 #f))
     "Make a blas-backend record from its kernels, in the order of the fields
-    above; each is a procedure or #f.  The offset GEMM and DOT kernels are
-    optional."
+    above; each is a procedure or #f.  The offset GEMM and DOT kernels and
+    the transposed weight-gradient hooks are optional."
     (%make-blas-backend name
                         gemm-f64 gemm-f32 gemm-strided-f64 gemm-strided-f32
                         gemv-f64 gemv-f32 dot-f64 dot-f32 axpy-f64 axpy-f32
@@ -235,7 +245,9 @@
                         conv-fwd-nhwc-im2col-f32 conv-bwd-data-nhwc-im2col-f32
                         conv-bwd-weights-nhwc-im2col-f32
                         gemm-offset-f64 gemm-offset-f32
-                        dot-offset-f64 dot-offset-f32))
+                        dot-offset-f64 dot-offset-f32
+                        conv-bwd-weights-t-im2col-f32
+                        conv-bwd-weights-t-nhwc-im2col-f32))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Configuration

@@ -738,8 +738,9 @@
               (and (= trace-id r1-id) (= r1-id r2-id))))))))
 
   (test-assert "transposed gradient output retains alloc-id = -1 (copy-path)"
-    ;; dW from Z = X @ W^T comes through a transpose VJP step, producing a
-    ;; non-row-major view.  copy-concrete-array is still required -> alloc-id = -1.
+    ;; dW from Z = X @ W^T comes through a transpose VJP step.  With
+    ;; ssa-row-major-outputs off it stays a non-row-major view, which
+    ;; copy-concrete-array copies -> alloc-id = -1.
     (let* ((ctx  (make-morphism-context))
            (X-mv (input-var '(1.0 2.0 3.0 4.0 5.0 6.0) '(3 2)))
            (W-mv (param-var '(0.1 0.2 0.3 0.4) '(2 2)))
@@ -747,18 +748,32 @@
            (Z-mv    (am:var-matmul X-mv Wt-mv))
            (loss-mv (am:var-mean Z-mv)))
       (let-values (((joint trace-results)
-                    (compile-and-realize/ctx ctx loss-mv (list W-mv))))
-        ;; dW gradient for W comes through transpose -> non-row-major -> must copy
+                    (parameterize ((ssa-row-major-outputs #f))
+                      (compile-and-realize/ctx ctx loss-mv (list W-mv)))))
         (= (output-alloc-id (cadr trace-results)) -1))))
 
+  (test-assert "row-major transposed-weight gradient is a pool buffer (no copy)"
+    ;; By default ssa-vjp computes dW as matmul(g^T, X),
+    ;; which writes its pool buffer in row-major order.
+    (let* ((ctx  (make-morphism-context))
+           (X-mv (input-var '(1.0 2.0 3.0 4.0 5.0 6.0) '(3 2)))
+           (W-mv (param-var '(0.1 0.2 0.3 0.4) '(2 2)))
+           (loss-mv (am:var-mean (am:var-matmul X-mv (am:var-transpose W-mv '(1 0))))))
+      (let-values (((joint trace-results)
+                    (compile-and-realize/ctx ctx loss-mv (list W-mv))))
+        (and (concrete-row-major? (cadr trace-results))
+             (>= (output-alloc-id (cadr trace-results)) 0)))))
+
   ;; A strided output is copied, at every replay, into one buffer that the
-  ;; plan holds, rather than into a fresh vector per run.
+  ;; plan holds, rather than into a fresh vector per run.  The output is
+  ;; kept strided by turning ssa-row-major-outputs off.
   (let* ((ctx  (make-morphism-context))
          (X-mv (input-var '(1.0 2.0 3.0 4.0 5.0 6.0) '(3 2)))
          (W-mv (param-var '(0.1 0.2 0.3 0.4) '(2 2)))
          (loss-mv (am:var-mean (am:var-matmul X-mv (am:var-transpose W-mv '(1 0))))))
     (let-values (((joint trace-results)
-                  (compile-and-realize/ctx ctx loss-mv (list W-mv))))
+                  (parameterize ((ssa-row-major-outputs #f))
+                    (compile-and-realize/ctx ctx loss-mv (list W-mv)))))
       (let ((trace-dW (concrete->list (cadr trace-results)))
             (data-of  (lambda (a) (cases array-morphism a
                                     (concrete-array (data _ _ _ _ _ _) data)
@@ -4064,7 +4079,25 @@
                      (list 'conv2d-bwd-data (list (cons 'g g) (cons 'w wt)) xshape
                            'segop/conv-bwd-data)
                      (list 'conv2d-bwd-weights (list (cons 'g g) (cons 'x x)) (vector fan CO)
-                           'segop/conv-bwd-weights)))))))
+                           'segop/conv-bwd-weights)))
+              ;; The weight gradient written transposed, as [CO, fan]: the
+              ;; transpose of the gradient above, bit for bit.
+              (let ((r  (cv-run 'conv2d-bwd-weights (cons '(transposed? . #t) cmeta)
+                                (list (cons 'g g) (cons 'x x)) (vector CO fan) dtype))
+                    (r0 (cv-run 'conv2d-bwd-weights cmeta
+                                (list (cons 'g g) (cons 'x x)) (vector fan CO) dtype)))
+                (test (name "transposed conv2d-bwd-weights runs on its executor")
+                      'segop/conv-bwd-weights (car r))
+                (test (name "transposed conv2d-bwd-weights is recognized") 'conv-bwd-weights-t (cadr r))
+                (test-assert (name "transposed conv2d-bwd-weights agrees with the interpreter")
+                  (cv-close? (caddr r) (cadddr r) dtype (* fan CO)))
+                (test-assert (name "transposed conv2d-bwd-weights is the transpose, bit for bit")
+                  (every (lambda (i)
+                           (every (lambda (j)
+                                    (eqv? (typed-vector-ref (caddr r) dtype (+ (* j fan) i))
+                                          (typed-vector-ref (caddr r0) dtype (+ (* i CO) j))))
+                                  (iota CO)))
+                         (iota fan))))))))
       '((nchw (2 3 6 6) 3 (3 3) (1 1) (1 1))
         (nchw (2 3 6 6) 3 (3 3) (2 2) (1 1))
         (nchw (2 3 7 5) 3 (2 2) (2 2) (0 0))
@@ -4825,3 +4858,114 @@
     (test-assert "a comparison passes no gradient"
       (s2-same-lists? (cadr (lt-run! cj)) (lt-elements (realize (morph> X c)))))))
 
+
+;;;; ============================================================
+;;;; Row-major gradient outputs
+;;;;
+;;;; A layer that multiplies by the transpose of its weights receives
+;;;; weight gradients that ssa-vjp computes in row-major order (see
+;;;; ssa-row-major-outputs).  Their replay copies no output, and the
+;;;; gradients equal, bit for bit, those of the transposed views that the
+;;;; program computes with ssa-row-major-outputs off.
+;;;; ============================================================
+
+(define (rm-vals n seed) (map (lambda (i) (* 0.9 (sin (+ (* 1.37 i) seed)))) (iota n)))
+(define (rm-var shape dt seed rg)
+  (am:make-var (morph-from-list (rm-vals (apply * shape) seed) (list->vector shape) dt) rg))
+(define (rm-tr v) (am:var-transpose v '(1 0)))
+;; A loss that weights every element of y differently.
+(define (rm-loss y shape dt) (am:var-mean (am:var* y (rm-var shape dt 9.1 #f))))
+
+;; A conv2d-fwd node as nanograd's var-conv2d builds it: x is [N,C,H,W] or
+;; [N,H,W,C], wt [C*KH*KW, CO], b [CO]; the output is [N*OH*OW, CO].
+(define (rm-conv x wt b k s p layout)
+  (let* ((xm (am:var-value x)) (xs (morph-shape xm)) (nhwc? (eq? layout 'nhwc))
+         (N (vector-ref xs 0))
+         (H (vector-ref xs (if nhwc? 1 2))) (W (vector-ref xs (if nhwc? 2 3)))
+         (out (lambda (n k s p) (+ 1 (quotient (+ n (* 2 p) (- k)) s))))
+         (OH (out H (car k) (car s) (car p))) (OW (out W (cadr k) (cadr s) (cadr p)))
+         (CO (vector-ref (morph-shape (am:var-value wt)) 1))
+         (y (am:make-var
+             (morphism-expr (gensym 'conv2d-) 'conv2d-fwd
+                            (list xm (am:var-value wt) (am:var-value b))
+                            (lambda (i) i) (vector (* N OH OW) CO) (morph-dtype xm)
+                            `((kernel-size . ,k) (stride . ,s) (padding . ,p)
+                              (spatial-output . (,OH ,OW))
+                              ,@(if nhwc? '((layout . nhwc)) '()))
+                            0)
+             #t)))
+    (am:morph-variable-parents-set! y (list x wt b))
+    y))
+
+;; Compiles the gradients of the loss (build) with respect to params with
+;; ssa-row-major-outputs set to rm?, runs the program once to trace it and
+;; twice more as replays.  Returns (joint trace-results replay-results).
+(define (rm-run build params rm?)
+  (let* ((loss  (build))
+         (fwd   (morphism-to-ssa loss))
+         (pv    (filter-map (lambda (p) (ssa-constant-id fwd (am:var-value p))) params))
+         (joint (parameterize ((ssa-row-major-outputs rm?))
+                  (ssa-vjp fwd pv (ssa-loss-binding-val fwd))))
+         (ctx   (make-morphism-context))
+         (trace (ssa-results->lists (ssa-realize/ctx ctx joint))))
+    (finalize-context! ctx)
+    (reset-context! ctx)
+    (ssa-realize/ctx ctx joint)
+    (let ((replay (ssa-realize/ctx ctx joint)))
+      (list joint trace replay))))
+
+;; The checks for one program: name, a thunk building the loss, the
+;; parameters.
+(define (rm-check name build params)
+  (let* ((new (rm-run build params #t))
+         (ref (rm-run build params #f))
+         (copies (lambda (joint) (any pair? (ssa-program-output-specs joint)))))
+    (test-assert (sprintf "~A: the reference copies a strided output" name)
+      (copies (car ref)))
+    (test-assert (sprintf "~A: the replay copies no output" name)
+      (not (copies (car new))))
+    (test-assert (sprintf "~A: every gradient is row-major" name)
+      (every concrete-row-major? (cdr (caddr new))))
+    (test-assert (sprintf "~A: the traced values equal the reference" name)
+      (equal? (cadr new) (cadr ref)))
+    (test-assert (sprintf "~A: the replayed values equal the reference" name)
+      (equal? (ssa-results->lists (caddr new)) (ssa-results->lists (caddr ref))))))
+
+(test-group "row-major gradient outputs"
+  ;; Two dense layers, relu(x @ W1^T + b1) @ W2^T + b2, large enough for
+  ;; the products to run on BLAS.
+  (for-each
+   (lambda (dt)
+     (let ((x  (rm-var '(8 24) dt 0.1 #f))
+           (W1 (rm-var '(16 24) dt 0.2 #t)) (b1 (rm-var '(16) dt 0.3 #t))
+           (W2 (rm-var '(4 16) dt 0.4 #t))  (b2 (rm-var '(4) dt 0.5 #t)))
+       (rm-check (sprintf "~A dense layers" dt)
+                 (lambda ()
+                   (let* ((h (am:var-relu (am:var+ (am:var-matmul x (rm-tr W1)) b1)))
+                          (z (am:var+ (am:var-matmul h (rm-tr W2)) b2)))
+                     (rm-loss z '(8 4) dt)))
+                 (list W1 b1 W2 b2))))
+   '(f64 f32))
+
+  ;; A convolution with weights W [CO, C*KH*KW], read as W^T, followed by a
+  ;; dense layer; with and without BLAS.
+  (for-each
+   (lambda (cs)
+     (let* ((dt (car cs)) (layout (cadr cs)) (xs (caddr cs)) (blas? (cadddr cs))
+            (x  (rm-var xs dt 0.1 #f))
+            (W  (rm-var '(4 27) dt 0.2 #t)) (b (rm-var '(4) dt 0.3 #t))
+            (V  (rm-var '(2 4) dt 0.4 #t)))
+       (dynamic-wind
+         (lambda () (unless blas? (disable-blas!)))
+         (lambda ()
+           (rm-check (sprintf "~A ~A convolution~A" dt layout (if blas? "" " without BLAS"))
+                     (lambda ()
+                       (let* ((y (am:var-relu (rm-conv x (rm-tr W) b '(3 3) '(2 2) '(1 1) layout)))
+                              (z (am:var-matmul y (rm-tr V))))
+                         (rm-loss z '(18 2) dt)))
+                     (list W b V)))
+         (lambda () (enable-blas!)))))
+   '((f32 nchw (2 3 6 6) #t)
+     (f64 nhwc (2 6 6 3) #t)
+     (f32 nchw (2 3 6 6) #f)
+     (f64 nhwc (2 6 6 3) #f))))
