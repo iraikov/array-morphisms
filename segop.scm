@@ -201,6 +201,7 @@
    call-request-function
    call-request-call
    call-request-bindings
+   call-request-arguments
    call-request-keep
    call-request-fetch
    call-request-donations
@@ -2181,6 +2182,8 @@
 ;;   call        the number of the call
 ;;   bindings    a list of (cid name device-array): the device array bound
 ;;               to each constant of the program, with the argument's name
+;;   arguments   a list of (cid . name): every argument the program reads,
+;;               bound to a device array or to a host array
 ;;   keep        a list of (k . origin): the outputs to return as device
 ;;               arrays, each with the history origin of its array (see
 ;;               make-device-array).  k indexes the program's outputs; the
@@ -2195,11 +2198,12 @@
 ;;   completion  set by the backend: the completion of the call, or #f when
 ;;               the call has finished
 (define-record-type call-request
-  (make-call-request function call bindings keep fetch donations wait? loop completion)
+  (make-call-request function call bindings arguments keep fetch donations wait? loop completion)
   call-request?
   (function call-request-function)
   (call call-request-call)
   (bindings call-request-bindings)
+  (arguments call-request-arguments)
   (keep call-request-keep)
   (fetch call-request-fetch)
   (donations call-request-donations)

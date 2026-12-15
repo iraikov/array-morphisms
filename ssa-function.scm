@@ -309,7 +309,7 @@
                  ;; A device array on the host is traced on its contents;
                  ;; one on another device always on a placeholder.
                  (m (cond ((not (device-array? v)) v)
-                          ((host-device? (device-array-device v)) (device-array-backing v))
+                          ((host-device? (device-array-device v)) (device-array-storage v))
                           (else #f)))
                  (id (and m (concrete-alloc-id m)))
                  (use? (and m
@@ -525,7 +525,7 @@
 
   (define (value-text v)
     (if (device-array? v)
-        (sprintf "~a ~a on ~a" (device-array-dtype v) (device-array-shape v) (device-name (device-array-device v)))
+        (sprintf "~a ~a on ~a" (device-array-dtype v) (device-array-shape v) (device-label (device-array-device v)))
         (sprintf "a host array ~a ~a" (morph-dtype v) (shape-list v))))
 
   ;; The device a call with BINDINGS runs on, and the problems that keep it
@@ -545,14 +545,19 @@
                                            (device-array-origin-text da))))))
                   das))
            (devices (delete-duplicates (map (lambda (b) (device-array-device (cdr b))) das) eq?))
-           (dev (if (pair? devices) (car devices) (host-device))))
+           ;; With no device arrays, the call runs where the registered
+           ;; backend that takes device arrays runs, or on the host.
+           (dev (cond ((pair? devices) (car devices))
+                      ((let ((b (current-device-backend)))
+                         (and b (device-backend-residency? b) (device-backend-device b))))
+                      (else (host-device)))))
       (cond
        ((> (length devices) 1)
         (values dev
                 (append dead
                         (map (lambda (b)
                                (make-problem (car b) 'wrong-device "all arguments on one device"
-                                             (device-name (device-array-device (cdr b)))
+                                             (device-label (device-array-device (cdr b)))
                                              (device-array-history-text (cdr b))))
                              das))))
        ((or (host-device? dev) (backend-for dev)) (values dev dead))
@@ -562,8 +567,8 @@
                         (map (lambda (b)
                                (make-problem (car b) 'no-backend
                                              (sprintf "no device backend registered for ~a runs this function, so it would run on the host; device-get makes a host array"
-                                                      (device-name dev))
-                                             (device-name dev) (device-array-history-text (cdr b))))
+                                                      (device-label dev))
+                                             (device-label dev) (device-array-history-text (cdr b))))
                              (filter (lambda (b) (device-array-live? (cdr b))) das))))))))
 
   (define (problems-message f problems)
@@ -640,7 +645,7 @@
                       (when cid
                         (hash-table-set! constants cid
                                          (cond ((not (device-array? v)) (staged spec (car b) v))
-                                               (on-host? (staged spec (car b) (device-array-backing v)))
+                                               (on-host? (staged spec (car b) (device-array-storage v)))
                                                (else (placeholder spec (car b) (device-array-shape v)
                                                                   (device-array-dtype v))))))))
                   bindings)
@@ -651,7 +656,7 @@
                         (error who "missing cotangent for output" (car s)))
                       (let* ((m (let ((v (cdr c)))
                                   (cond ((and (device-array? v) (host-device? (device-array-device v)))
-                                         (device-array-backing v))
+                                         (device-array-storage v))
                                         ((device-array? v)
                                          (error who (sprintf "the cotangent for ~a must be a host array or a device array on the host" (car s))))
                                         (else v))))
@@ -671,6 +676,7 @@
                                     (let ((cid (cdr (assq (car b) (spec-arg-cids spec)))))
                                       (and cid (device-array? (cdr b)) (list cid (car b) (cdr b)))))
                                   bindings)
+                      (filter-map (lambda (a) (and (cdr a) (cons (cdr a) (car a)))) (spec-arg-cids spec))
                       (append (filter-map (lambda (o) (and (kept? (car o))
                                                            (cons (cdr o) (list 'output fname (car o) n))))
                                           (spec-outputs spec))
@@ -685,9 +691,12 @@
                                       (and cid (device-array? (cdr (assq (cdr p) bindings))) (cons pos cid))))
                                   (ssa-function-donate f))
                       (not async?) #f #f)))
-               (results (run-program! who f spec ctx program request))
+               (device-args? (any (lambda (b) (and (device-array? (cdr b))
+                                                   (not (host-device? (device-array-device (cdr b))))))
+                                  bindings))
+               (results (run-program! who f spec ctx program request device-args?))
                (completion (or (and request (call-request-completion request))
-                               (completed-completion (sprintf "~a call ~a on ~a" fname n (device-name dev)) dev)))
+                               (completed-completion (sprintf "~a call ~a on ~a" fname n (device-label dev)) dev)))
                ;; A host array the caller receives: in place, a copy, or
                ;; copied into a vector of INTO.
                (host-result (lambda (m) (if copy? (copy-concrete-array m) m)))
@@ -695,7 +704,7 @@
                (as-kept (lambda (m origin)
                           (if (device-array? m)
                               m
-                              (make-device-array dev (device-backing-upload dev m)
+                              (make-device-array dev (device-storage-upload dev m)
                                                  (shape-list m) (morph-dtype m) origin))))
                (as-fetched (lambda (m)
                              (if (array-future? m)
@@ -703,11 +712,26 @@
                                  (let ((c (copy-concrete-array m)))
                                    (make-array-future (host-device) (lambda () #t) (lambda () c)
                                                       "an output copied to the host")))))
+               ;; An output that is an argument bound to a device array on
+               ;; another device comes back as its placeholder: it is a copy
+               ;; of that device array.
+               (bound-output (lambda (m)
+                               (and (not on-host?)
+                                    (let ((b (find (lambda (b)
+                                                     (and (device-array? (cdr b))
+                                                          (eq? m (hash-table-ref/default
+                                                                  (spec-staging spec) (cons 'placeholder (car b)) #f))))
+                                                   bindings)))
+                                      (and b (device-copy (cdr b)))))))
                (outputs
                 (map (lambda (o)
-                       (let ((m (vector-ref results (cdr o))) (name (car o)))
+                       (let* ((m0 (vector-ref results (cdr o)))
+                              (m (or (bound-output m0) m0))
+                              (name (car o)))
                          (cons name
                                (cond ((kept? name) (as-kept m (list 'output fname name n)))
+                                     ((device-array? m)
+                                      (if (memq name fetch) (device-get-async m) (device-get m)))
                                      ((memq name fetch) (as-fetched m))
                                      ((assq name into) => (lambda (d) (copy-concrete-array-into m (cdr d))))
                                      (else (host-result m))))))
@@ -729,11 +753,12 @@
                     (ssa-function-donate f))
           (values outputs gradients completion)))))
 
-  (define (run-program! who f spec ctx program request)
+  (define (run-program! who f spec ctx program request device-args?)
     ;; Runs PROGRAM in CTX and returns the vector of its outputs.  With a
-    ;; call request, the call runs on the request's device: a first call
-    ;; traces on the host with placeholders and then runs as the first
-    ;; replay, so that the device sees the real call.
+    ;; call request, the call runs on the request's device.  When device
+    ;; arrays of that device are bound (DEVICE-ARGS?), a first call traces on
+    ;; the host with placeholders and then runs as the first replay, so that
+    ;; the device sees the real call.
     (let ((once (lambda ()
                   (let* ((mode (context-mode ctx))
                          (t0 (now-ms))
@@ -749,14 +774,14 @@
                           ((not (spec-first-replay-ms spec)) (spec-first-replay-ms-set! spec dt)))
                     (values results mode)))))
       (let-values (((results mode) (once)))
-        (let-values (((results mode) (if (and request (not (eq? mode 'replay))) (once) (values results mode))))
-          (when request
+        (let-values (((results mode) (if (and device-args? (not (eq? mode 'replay))) (once) (values results mode))))
+          (when device-args?
             (let ((dp (ssa-program-device-plan program)))
               (unless (and dp (device-backend-residency? (car dp)))
                 (device-array-error
                  who (ssa-function-name f) 'no-backend '()
                  (sprintf "~a: the device backend for ~a did not take this function's plan, so the call cannot run on that device; device-get makes host arrays, which run on the host."
-                          (ssa-function-name f) (device-name (device-backend-device (current-device-backend))))))))
+                          (ssa-function-name f) (device-label (device-backend-device (current-device-backend))))))))
           (spec-calls-set! spec (+ 1 (spec-calls spec)))
           results))))
 
@@ -900,7 +925,7 @@
                                 (if (and (memq (car o) fetch) (device-array? v)) (device-get-async v) v))))
                       (or outputs '()))))
       (values (append outs (list (cons 'loop-iterations count)))
-              (completed-completion (sprintf "a loop of ~a, ~a iterations, on ~a" fname iterations (device-name dev))
+              (completed-completion (sprintf "a loop of ~a, ~a iterations, on ~a" fname iterations (device-label dev))
                                     dev))))
 
   (define (ssa-function-check-bindings f bindings)
@@ -919,7 +944,7 @@
                     (da? (device-array? v)))
                `((argument . ,name)
                  (value . ,(if da? 'device-array 'host-array))
-                 (device . ,(if da? (device-name (device-array-device v)) "host"))
+                 (device . ,(if da? (device-label (device-array-device v)) "host"))
                  (history . ,(and da? (device-array-history-text v)))
                  (action . ,(cond (p 'rejected)
                                   ((and (not da?) (not (host-device? dev))) 'uploaded)

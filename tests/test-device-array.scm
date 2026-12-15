@@ -61,7 +61,7 @@
 (define (plain-message? m)
   (and (string? m) (not (substring-index "cid-" m)) (not (substring-index "#<" m))))
 
-;; A stand-in device, distinct from the host, whose backings are host
+;; A stand-in device, distinct from the host, whose storage are host
 ;; arrays of its own.  It counts the downloads of its arrays.
 (define mock-downloads 0)
 
@@ -69,17 +69,17 @@
   (object
    ((device? self) #t)
    ((device-name self) "mock")
-   ((device-backing-upload self arr) (copy-concrete-array arr))
-   ((device-backing-zeros self shape dtype)
+   ((device-storage-upload self arr) (copy-concrete-array arr))
+   ((device-storage-zeros self shape dtype)
     (device-get (device-zeros (host-device) shape dtype)))
-   ((device-backing-download self backing shape dtype into)
+   ((device-storage-download self storage shape dtype into)
     (set! mock-downloads (+ mock-downloads 1))
-    (if into (copy-concrete-array-into backing into) (copy-concrete-array backing)))
-   ((device-backing-download-async self backing shape dtype)
+    (if into (copy-concrete-array-into storage into) (copy-concrete-array storage)))
+   ((device-storage-download-async self storage shape dtype)
     (set! mock-downloads (+ mock-downloads 1))
-    (let ((a (copy-concrete-array backing)))
+    (let ((a (copy-concrete-array storage)))
       (make-array-future self (lambda () #t) (lambda () a) "a copy from the stand-in device")))
-   ((device-backing-copy self backing shape dtype) (copy-concrete-array backing))))
+   ((device-storage-copy self storage shape dtype) (copy-concrete-array storage))))
 
 (define x0 (da-arr (da-seq 6 1.0) '(2 3)))
 (define w0 (da-arr (da-seq 12 0.5) '(3 4)))
@@ -323,7 +323,7 @@
 ;;;; ============================================================
 
 ;; A stand-in residency backend on the stand-in device.  It runs the replay
-;; plan on the host, with the backings of the request's device arrays in
+;; plan on the host, with the storage of the request's device arrays in
 ;; place of their constants, and returns kept outputs as device arrays of
 ;; the stand-in device and fetched ones as futures.  It records the last
 ;; request.  With decline? true it declines every plan.
@@ -336,7 +336,7 @@
    (lambda (dp constants request)
      (set! last-request request)
      (let ((prog (car dp)) (plan (cadr dp)) (pool (caddr dp)))
-       (for-each (lambda (b) (hash-table-set! constants (car b) (device-array-backing (caddr b))))
+       (for-each (lambda (b) (hash-table-set! constants (car b) (device-array-storage (caddr b))))
                  (call-request-bindings request))
        (let* ((vals (execute-replay-plan plan pool constants))
               (specs (ssa-program-output-specs prog))

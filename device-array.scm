@@ -31,12 +31,12 @@
 (module array-morphisms-device-array
 
   (;; devices
-   device? device-name host-device host-device?
+   device? device-name device-label host-device host-device?
    device-put device-zeros device-copy
 
    ;; the operations a device implements
-   device-backing-upload device-backing-zeros device-backing-download
-   device-backing-download-async device-backing-copy device-backing-release!
+   device-storage-upload device-storage-zeros device-storage-download
+   device-storage-download-async device-storage-copy device-storage-release!
 
    ;; device arrays
    device-array? device-array-shape device-array-dtype device-array-device
@@ -45,7 +45,7 @@
    device-array-describe device-array-history-text device-array-origin-text device-array-state-text
    device-array-free!
    device-get device-get-async
-   make-device-array device-array-backing device-array-consume! device-array-fail!
+   make-device-array device-array-storage device-array-consume! device-array-fail!
    device-array-origin-set!
    device-array-check-live
 
@@ -78,47 +78,52 @@
   ;;; ================================================================
 
   ;; The operations of a device.  A device backend's device objects
-  ;; implement them.  A backing is the device's own representation of the
-  ;; contents of one array; only the device's operations look inside it.
+  ;; implement them.  The storage of a device array is the device's own
+  ;; representation of its elements; only the device's operations look
+  ;; inside it.
   (define-predicate device?)
-  ;; A short name, such as "host" or "cuda:0 (NVIDIA H100)", for messages.
+  ;; The device's name, such as "host" or "NVIDIA H100".
   (define-operation (device-name dev))
-  ;; The contents of the host array arr, copied to a new backing.
-  (define-operation (device-backing-upload dev arr))
-  ;; A new backing of zeros for an array of shape (a list) and dtype.
-  (define-operation (device-backing-zeros dev shape dtype))
-  ;; A host array holding the contents of backing, of shape and dtype.  With
+  ;; How messages name the device, such as "host" or "cuda (NVIDIA
+  ;; H100)"; the device's name unless the device says otherwise.
+  (define-operation (device-label dev) (device-name dev))
+  ;; The contents of the host array arr, copied to a new storage.
+  (define-operation (device-storage-upload dev arr))
+  ;; A new storage of zeros for an array of shape (a list) and dtype.
+  (define-operation (device-storage-zeros dev shape dtype))
+  ;; A host array holding the contents of storage, of shape and dtype.  With
   ;; into, a typed vector of the dtype with room for the elements, the
   ;; array is over into; otherwise it is over a fresh vector.
-  (define-operation (device-backing-download dev backing shape dtype into))
+  (define-operation (device-storage-download dev storage shape dtype into))
   ;; An array future for the same, started now and not waited for.
-  (define-operation (device-backing-download-async dev backing shape dtype))
-  ;; A new backing with the same contents as backing.
-  (define-operation (device-backing-copy dev backing shape dtype))
-  ;; Releases backing; it is not used afterwards.
-  (define-operation (device-backing-release! dev backing) (void))
+  (define-operation (device-storage-download-async dev storage shape dtype))
+  ;; A new storage with the same contents as storage.
+  (define-operation (device-storage-copy dev storage shape dtype))
+  ;; Releases storage; it is not used afterwards.
+  (define-operation (device-storage-release! dev storage) (void))
 
   (define-predicate host-device?)
 
-  ;; The host device: a backing is a row-major host array of its own.
+  ;; The host device: a device array's storage is a row-major host array
+  ;; of its own.
   (define the-host-device
     (object
      ((device? self) #t)
      ((host-device? self) #t)
      ((device-name self) "host")
-     ((device-backing-upload self arr) (copy-concrete-array arr))
-     ((device-backing-zeros self shape dtype)
+     ((device-storage-upload self arr) (copy-concrete-array arr))
+     ((device-storage-zeros self shape dtype)
       (let* ((n (shape-size (list->vector shape)))
              (v (allocate-typed-vector dtype n))
              (zero (if (memq dtype '(f32 f64)) 0.0 0)))
         (do ((i 0 (+ i 1))) ((= i n)) (typed-vector-set! v dtype i zero))
         (make-morphism v (list->vector shape) dtype)))
-     ((device-backing-download self backing shape dtype into)
-      (if into (copy-concrete-array-into backing into) (copy-concrete-array backing)))
-     ((device-backing-download-async self backing shape dtype)
-      (let ((arr (copy-concrete-array backing)))
+     ((device-storage-download self storage shape dtype into)
+      (if into (copy-concrete-array-into storage into) (copy-concrete-array storage)))
+     ((device-storage-download-async self storage shape dtype)
+      (let ((arr (copy-concrete-array storage)))
         (make-array-future self (lambda () #t) (lambda () arr) "a copy from the host device")))
-     ((device-backing-copy self backing shape dtype) (copy-concrete-array backing))))
+     ((device-storage-copy self storage shape dtype) (copy-concrete-array storage))))
 
   (define (host-device)
     "The host device."
@@ -195,7 +200,7 @@
   ;;; ================================================================
 
   ;; serial      a number of its own, for messages and keys
-  ;; backing     the device's representation of its contents
+  ;; storage     the device's representation of its contents
   ;; shape       a list of extents
   ;; origin      where it came from: (put label), (zeros label),
   ;;             (copy text label), (output function name call),
@@ -205,11 +210,11 @@
   ;;             (failed function call message)
   ;; completion  the completion of the call that writes it, or #f
   (define-record-type device-array
-    (%make-device-array serial device backing shape dtype origin state completion)
+    (%make-device-array serial device storage shape dtype origin state completion)
     device-array?
     (serial device-array-serial)
     (device device-array-device)
-    (backing %device-array-backing device-array-backing-set!)
+    (storage %device-array-storage device-array-storage-set!)
     (shape device-array-shape)
     (dtype device-array-dtype)
     (origin device-array-origin device-array-origin-set!)
@@ -219,20 +224,20 @@
   (define serial-counter 0)
 
   (define (release! da)
-    (let ((b (%device-array-backing da)))
+    (let ((b (%device-array-storage da)))
       (when b
-        (device-array-backing-set! da #f)
-        (device-backing-release! (device-array-device da) b))))
+        (device-array-storage-set! da #f)
+        (device-storage-release! (device-array-device da) b))))
 
-  (define (make-device-array device backing shape dtype origin #!optional (completion #f))
-    "A device array on device over backing, of shape (a list) and dtype,
+  (define (make-device-array device storage shape dtype origin #!optional (completion #f))
+    "A device array on device over storage, of shape (a list) and dtype,
      with the history origin (see the record above) and the completion of
      the call that writes it, or #f.  For implementations of devices and
      of calls; programs make device arrays with device-put and its kin.
-     The backing is released when the array is freed, consumed or
+     The storage is released when the array is freed, consumed or
      collected."
     (set! serial-counter (+ serial-counter 1))
-    (let ((da (%make-device-array serial-counter device backing shape dtype origin 'live completion)))
+    (let ((da (%make-device-array serial-counter device storage shape dtype origin 'live completion)))
       (set-finalizer! da release!)
       da))
 
@@ -244,9 +249,9 @@
 
   (define (device-array-consume! da function call argument)
     "Marks da as consumed by call number call of function, which it was
-     donated to as argument; its backing now belongs to that call."
+     donated to as argument; its storage now belongs to that call."
     (device-array-state-set! da (list 'consumed function call argument))
-    (device-array-backing-set! da #f))
+    (device-array-storage-set! da #f))
 
   (define (device-array-fail! da function call message)
     "Marks da as belonging to call number call of function, which failed
@@ -299,13 +304,13 @@
      device, where it came from, and whether it was consumed, freed or
      written by a call that failed."
     (sprintf "~a ~a on ~a, ~a." (dtype-text da) (shape-text (device-array-shape da))
-             (device-name (device-array-device da)) (device-array-history-text da)))
+             (device-label (device-array-device da)) (device-array-history-text da)))
 
-  (define (device-array-backing da)
-    "The backing of the live device array da, for implementations of
+  (define (device-array-storage da)
+    "The storage of the live device array da, for implementations of
      devices and of calls."
-    (device-array-check-live 'device-array-backing da)
-    (%device-array-backing da))
+    (device-array-check-live 'device-array-storage da)
+    (%device-array-storage da))
 
   (define (device-array-check-live who da)
     "Signals a device-array error unless da is live: it names what became
@@ -328,7 +333,7 @@
      a string or #f, names it in its history."
     (unless (concrete-array? arr) (error 'device-put "not a host array" arr))
     (unless (device? device) (error 'device-put "not a device" device))
-    (make-device-array device (device-backing-upload device arr)
+    (make-device-array device (device-storage-upload device arr)
                        (vector->list (morph-shape arr)) (morph-dtype arr) (list 'put label)))
 
   (define (device-zeros device shape dtype #!key (label #f))
@@ -336,7 +341,7 @@
     (unless (device? device) (error 'device-zeros "not a device" device))
     (unless (and (list? shape) (every (lambda (n) (and (exact-integer? n) (>= n 0))) shape))
       (error 'device-zeros "the shape must be a list of non-negative integers" shape))
-    (make-device-array device (device-backing-zeros device shape dtype) shape dtype (list 'zeros label)))
+    (make-device-array device (device-storage-zeros device shape dtype) shape dtype (list 'zeros label)))
 
   (define (device-copy da #!key (label #f))
     "A new device array on the device of da with the same contents, which
@@ -344,7 +349,7 @@
     (device-array-check-live 'device-copy da)
     (block-until-ready! da)
     (let ((dev (device-array-device da)))
-      (make-device-array dev (device-backing-copy dev (%device-array-backing da)
+      (make-device-array dev (device-storage-copy dev (%device-array-storage da)
                                                   (device-array-shape da) (device-array-dtype da))
                          (device-array-shape da) (device-array-dtype da)
                          (list 'copy (sprintf "an ~a ~a array (~a)" (dtype-text da) (shape-text (device-array-shape da))
@@ -357,14 +362,14 @@
      vector of da's dtype with room for its elements."
     (device-array-check-live 'device-get da)
     (block-until-ready! da)
-    (device-backing-download (device-array-device da) (%device-array-backing da)
+    (device-storage-download (device-array-device da) (%device-array-storage da)
                              (device-array-shape da) (device-array-dtype da) into))
 
   (define (device-get-async da)
     "An array future of the contents of the device array da as they are
      now: a later call that overwrites da does not change it."
     (device-array-check-live 'device-get-async da)
-    (device-backing-download-async (device-array-device da) (%device-array-backing da)
+    (device-storage-download-async (device-array-device da) (%device-array-storage da)
                                    (device-array-shape da) (device-array-dtype da)))
 
   (define (device-array-free! da)
