@@ -69,6 +69,10 @@
    var-negate
    var-abs
    var-relu
+   var-where
+   var-max
+   var-min
+   var-clamp
    var-sigmoid
    var-tanh
    var-sum
@@ -92,6 +96,7 @@
   (import scheme (chicken base))
   (import (only srfi-1 iota any filter every map fold take drop make-list))
   (import (only srfi-4
+                make-f64vector
                 f32vector? f64vector? s32vector? s64vector?
                 f32vector-length f64vector-length
                 s32vector-length s64vector-length
@@ -546,6 +551,42 @@
     out))
 
 
+
+(define (var-where c a b)
+  "Gradient-tracking selection (see morph-where): the element of a where
+   c is not zero, else the element of b.  c is a variable or a morphism
+   and gets no gradient.  The gradient of a is g where c is not zero and 0
+   elsewhere, summed to a's shape; that of b the other way round."
+  (let* ((cv  (if (morph-variable? c) (var-value c) c))
+         (x   (var-value a))
+         (y   (var-value b))
+         (rg  (grad-requires? (list a b)))
+         (out (make-var (morph-where cv x y) rg)))
+    (when rg
+      (morph-variable-parents-set! out (filter var-requires-grad? (list a b)))
+      (morph-variable-grad-fn-set! out
+        (lambda (g)
+          (let ((zero (make-morphism (make-f64vector 1 0.0) '() 'f64)))
+            (when (var-requires-grad? a)
+              (accumulate-grad! a (reduce-sum-to (morph-where cv g zero) (morph-shape x))))
+            (when (var-requires-grad? b)
+              (accumulate-grad! b (reduce-sum-to (morph-where cv zero g) (morph-shape y))))))))
+    out))
+
+(define (var-max a b)
+  "Gradient-tracking element-wise maximum (see morph-max); the gradient
+   goes to the argument selected."
+  (var-where (morph>= (var-value a) (var-value b)) a b))
+
+(define (var-min a b)
+  "Gradient-tracking element-wise minimum (see morph-min)."
+  (var-where (morph<= (var-value a) (var-value b)) a b))
+
+(define (var-clamp x lo hi)
+  "Gradient-tracking clamp (see morph-clamp): x where it lies between lo
+   and hi, which receive the gradient where they are selected."
+  (var-where (morph< (var-value x) (var-value lo)) lo
+             (var-where (morph> (var-value x) (var-value hi)) hi x)))
 
 (define (var-relu v)
   "Gradient-tracking ReLU.  d/dx = g * heaviside(x)  [lazy]"

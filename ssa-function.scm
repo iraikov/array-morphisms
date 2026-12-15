@@ -51,6 +51,40 @@
 ;;; buffer pool and are overwritten by its next call; pass copy?: #t to
 ;;; receive fresh copies.
 ;;;
+;;; Device arrays.  An argument may also be bound to a device array (see
+;;; device-array.scm).  The call then runs on that array's device: on the
+;;; host, device arrays bind their contents; on another device, through
+;;; the device backend registered for it, which reads them in place.  The
+;;; arguments of one call must all be on one device.  keep: names the
+;;; outputs returned as device arrays and fetch: the outputs returned as
+;;; array futures, copies to the host that the caller takes when it needs
+;;; them.  ssa-function-call/async returns every output and gradient as a
+;;; device array or a future, with a completion, and does not wait.
+;;;
+;;; Donation.  donate: declares pairs (output . argument): the output may
+;;; be written into the memory of the device array bound to the argument,
+;;; which the call then consumes; using it afterwards is an error that
+;;; names the call.  A donated output is always returned as a device
+;;; array.
+;;;
+;;; Observed outputs.  observe: lists outputs that the build procedure
+;;; returns but that are computed only by calls that ask for them with
+;;; observe:.  Such a call uses a specialization of its own.
+;;;
+;;; Loops.  ssa-function-loop calls a function again and again, each
+;;; call's donated outputs becoming the next call's arguments, until an
+;;; output the function computes says to stop or for a given number of
+;;; iterations.  With until:, the loop runs a variant of the function in
+;;; which every donated output keeps its argument's value once the stop
+;;; condition holds, so that an iteration after the stop changes nothing.
+;;;
+;;; Location errors.  A call checks every binding before it runs.  A
+;;; device array that was consumed, freed or written by a failed call,
+;;; arguments on several devices, and a device that no backend runs on
+;;; are reported together in one device-array condition (see
+;;; device-array.scm) that names each argument and its value's history.
+;;; ssa-function-check-bindings reports the same without running.
+;;;
 ;;; Contexts.  By default each specialization owns a morphism context.  A
 ;;; function made with context: CTX runs in CTX instead, and so has one
 ;;; specialization only: a call with other argument shapes is an error.
@@ -69,6 +103,10 @@
    ssa-function?
    ssa-function-name
    ssa-function-call
+   ssa-function-call/async
+   ssa-function-loop
+   ssa-function-check-bindings
+   ssa-function-calls
    ssa-function-specializations
    ssa-function-specialization
    ssa-function-stats
@@ -79,13 +117,19 @@
           (chicken format)
           (only (scheme time) current-jiffy jiffies-per-second)
           (only srfi-1 filter filter-map find any every delete iota take
-                list-index)
+                list-index delete-duplicates remove)
           (only srfi-69 make-hash-table hash-table-ref/default hash-table-set!)
+          (only srfi-4 s64vector)
+          (only (scheme base) exact-integer?)
           datatype
           array-morphisms-core
           array-morphisms-context
-          (only array-morphisms-grad make-var var-value morph-variable?)
-          array-morphisms-ssa)
+          (only array-morphisms-grad make-var var-value morph-variable? var-where)
+          array-morphisms-ssa
+          (only array-morphisms-segop current-device-backend device-backend-device
+                device-backend-residency? make-call-request call-request-completion
+                current-call-request)
+          array-morphisms-device-array)
 
   ;;; ================================================================
   ;;; Records
@@ -93,7 +137,7 @@
 
   (define-record-type ssa-function
     (%make-ssa-function name build wrt loss cotangents max-specializations context
-                        trace-with-arguments? specs)
+                        trace-with-arguments? specs donate observe calls loop-fns)
     ssa-function?
     (name ssa-function-name)
     (build ssa-function-build)
@@ -103,7 +147,11 @@
     (max-specializations ssa-function-max-specializations)
     (context ssa-function-context)         ; a morphism context or #f
     (trace-with-arguments? ssa-function-trace-with-arguments?)
-    (specs ssa-function-specs ssa-function-specs-set!))  ; most recent first
+    (specs ssa-function-specs ssa-function-specs-set!)   ; most recent first
+    (donate ssa-function-donate)           ; ((output . argument) ...)
+    (observe ssa-function-observe)         ; output names computed only on request
+    (calls ssa-function-calls ssa-function-calls-set!)   ; calls so far
+    (loop-fns ssa-function-loop-fns ssa-function-loop-fns-set!))  ; ((until . frozen function) ...)
 
   ;; One compiled specialization.
   ;;   key        ((name shape dtype) ...) sorted by name
@@ -117,9 +165,10 @@
   ;;              zero array for an argument no gradient reaches
   ;;   staging    hash table name -> row-major array used to copy
   ;;              arguments that cannot be bound in place
+  ;;   observed   the observed outputs this specialization computes
   (define-record-type ssa-specialization
     (%make-specialization key wrt-names program ctx arg-cids seed-cids outputs grads staging
-                          calls build-ms trace-ms first-replay-ms)
+                          calls build-ms trace-ms first-replay-ms observed)
     ssa-specialization?
     (key spec-key)
     (wrt-names spec-wrt-names)
@@ -133,7 +182,8 @@
     (calls spec-calls spec-calls-set!)
     (build-ms spec-build-ms)
     (trace-ms spec-trace-ms spec-trace-ms-set!)
-    (first-replay-ms spec-first-replay-ms spec-first-replay-ms-set!))
+    (first-replay-ms spec-first-replay-ms spec-first-replay-ms-set!)
+    (observed spec-observed))
 
   ;;; ================================================================
   ;;; Construction
@@ -141,7 +191,8 @@
 
   (define (make-ssa-function build #!key (wrt '()) (loss #f) (cotangents '())
                              (max-specializations #f) (context #f)
-                             (trace-with-arguments? #f) (name 'ssa-function))
+                             (trace-with-arguments? #f) (name 'ssa-function)
+                             (donate '()) (observe '()))
     "A compiled function whose expression BUILD makes from its arguments.
 
      BUILD is a procedure of one argument, an association list from
@@ -163,15 +214,38 @@
      a single specialization.  With TRACE-WITH-ARGUMENTS? true, the
      expression is built on the first call's argument arrays rather than
      on placeholders, so that BUILD may also reach arguments through its
-     closure."
+     closure.
+
+     DONATE lists pairs (output . argument): the output may be written
+     into the memory of the device array bound to the argument, which the
+     call consumes.  The output and the argument must have the same shape
+     and dtype, which is checked when a specialization is compiled.
+     OBSERVE lists outputs of BUILD computed only by calls that ask for
+     them (see ssa-function-call); they get no cotangents."
     (let ((wrt? (cond ((procedure? wrt) wrt)
                       ((list? wrt) (lambda (n) (and (memq n wrt) #t)))
                       (else (error 'make-ssa-function "wrt must be a list or a predicate" wrt)))))
       (unless (or (eq? cotangents 'all)
                   (and (list? cotangents) (every symbol? cotangents)))
         (error 'make-ssa-function "cotangents must be a list of output names or all" cotangents))
+      (unless (and (list? donate) (every (lambda (p) (and (pair? p) (symbol? (car p)) (symbol? (cdr p)))) donate))
+        (error 'make-ssa-function "donate must be a list of pairs (output . argument)" donate))
+      (let ((dup (lambda (xs) (find (lambda (x) (> (length (filter (lambda (y) (eq? x y)) xs)) 1)) xs))))
+        (cond ((dup (map car donate))
+               => (lambda (o) (error 'make-ssa-function (sprintf "output ~a is donated twice" o))))
+              ((dup (map cdr donate))
+               => (lambda (a) (error 'make-ssa-function (sprintf "argument ~a receives two donated outputs" a))))))
+      (unless (and (list? observe) (every symbol? observe))
+        (error 'make-ssa-function "observe must be a list of output names" observe))
+      (for-each (lambda (o)
+                  (when (or (eq? o loss) (and (list? cotangents) (memq o cotangents)))
+                    (error 'make-ssa-function
+                           (sprintf "observed output ~a cannot be the loss or have a cotangent" o)))
+                  (when (assq o donate)
+                    (error 'make-ssa-function (sprintf "observed output ~a cannot be donated" o))))
+                observe)
       (%make-ssa-function name build wrt? loss cotangents max-specializations context
-                          trace-with-arguments? '())))
+                          trace-with-arguments? '() donate observe 0 '())))
 
   ;;; ================================================================
   ;;; Helpers
@@ -193,9 +267,10 @@
     (sort-by-name
      (map (lambda (b)
             (let ((m (cdr b)))
-              (unless (concrete-array? m)
-                (error 'ssa-function-call "an argument must be a concrete array" (car b)))
-              (list (car b) (shape-list m) (morph-dtype m))))
+              (cond ((device-array? m) (list (car b) (device-array-shape m) (device-array-dtype m)))
+                    ((concrete-array? m) (list (car b) (shape-list m) (morph-dtype m)))
+                    (else (error 'ssa-function-call
+                                 (sprintf "argument ~a must be an array or a device array" (car b)))))))
           bindings)))
 
   (define (sort-by-name entries)
@@ -230,16 +305,22 @@
       (if (null? key)
           (reverse acc)
           (let* ((k (car key))
-                 (m (cdr (assq (car k) bindings)))
-                 (id (concrete-alloc-id m))
-                 (use? (and (ssa-function-trace-with-arguments? f)
+                 (v (cdr (assq (car k) bindings)))
+                 ;; A device array on the host is traced on its contents;
+                 ;; one on another device always on a placeholder.
+                 (m (cond ((not (device-array? v)) v)
+                          ((host-device? (device-array-device v)) (device-array-backing v))
+                          (else #f)))
+                 (id (and m (concrete-alloc-id m)))
+                 (use? (and m
+                            (ssa-function-trace-with-arguments? f)
                             (concrete-row-major? m)
                             (not (memv id seen)))))
             (loop (cdr key)
                   (if use? (cons id seen) seen)
                   (cons (cons (car k) (if use? m (zero-array (cadr k) (caddr k)))) acc))))))
 
-  (define (compile-specialization f key wrt-names bindings)
+  (define (compile-specialization f key wrt-names bindings observed)
     (let ((ctx (ssa-function-context f)))
       (when (and ctx (not (eq? (context-mode ctx) 'trace)))
         (error 'ssa-function-call "the function's context has already been used"
@@ -253,7 +334,15 @@
            (outs (let ((o ((ssa-function-build f) arg-vars)))
                    (unless (and (list? o) (every pair? o) (pair? o))
                      (error 'make-ssa-function "build must return a non-empty alist of outputs" o))
-                   (map (lambda (e) (cons (car e) (as-variable (cdr e)))) o)))
+                   (check-declared-names f (map car o) (map car key))
+                   ;; Observed outputs not asked for are left out, and so is
+                   ;; every value only they need.
+                   (filter-map (lambda (e)
+                                 (and (or (not (memq (car e) (ssa-function-observe f)))
+                                          (memq (car e) observed))
+                                      (cons (car e) (as-variable (cdr e)))))
+                               o)))
+           (_ (check-donations f outs key))
            (out-names (map car outs))
            (loss (ssa-function-loss f))
            (cots (let ((c (ssa-function-cotangents f)))
@@ -319,18 +408,64 @@
         (%make-specialization key wrt-names program
                               (or (ssa-function-context f) (make-morphism-context))
                               arg-cids seed-cids outputs grads (make-hash-table) 0
-                              (- (now-ms) t0) #f #f))))
+                              (- (now-ms) t0) #f #f observed))))
+
+  (define (check-declared-names f out-names arg-names)
+    ;; The outputs and arguments named by donate: and observe: exist.
+    (for-each (lambda (p)
+                (unless (memq (car p) out-names)
+                  (error 'make-ssa-function
+                         (sprintf "~a: donated output ~a is not an output; the outputs are ~a"
+                                  (ssa-function-name f) (car p) out-names)))
+                (unless (memq (cdr p) arg-names)
+                  (error 'make-ssa-function
+                         (sprintf "~a: output ~a is donated to ~a, which is not an argument; the arguments are ~a"
+                                  (ssa-function-name f) (car p) (cdr p) arg-names))))
+              (ssa-function-donate f))
+    (for-each (lambda (o)
+                (unless (memq o out-names)
+                  (error 'make-ssa-function
+                         (sprintf "~a: observed output ~a is not an output; the outputs are ~a"
+                                  (ssa-function-name f) o out-names))))
+              (ssa-function-observe f)))
+
+  (define (check-donations f outs key)
+    ;; Each donated output has the shape and dtype of its argument.
+    (let ((bad (filter-map
+                (lambda (p)
+                  (let* ((m (var-value (cdr (assq (car p) outs))))
+                         (k (assq (cdr p) key))
+                         (out-text (sprintf "~a ~a" (morph-dtype m) (shape-list m)))
+                         (arg-text (sprintf "~a ~a" (caddr k) (cadr k))))
+                    (and (not (equal? (list (shape-list m) (morph-dtype m)) (cdr k)))
+                         (cons (make-problem (cdr p) 'donation arg-text out-text #f)
+                               (sprintf "output ~a (~a) is donated to argument ~a (~a)"
+                                        (car p) out-text (cdr p) arg-text)))))
+                (ssa-function-donate f))))
+      (when (pair? bad)
+        (device-array-error
+         'ssa-function-call (ssa-function-name f) 'donation (map car bad)
+         (sprintf "~a: a donated output must have the shape and dtype of its argument: ~a."
+                  (ssa-function-name f) (string-join (map cdr bad) "; "))))))
+
+  (define (string-join strs sep)
+    (if (null? strs) ""
+        (fold-left (lambda (acc s) (string-append acc sep s)) (car strs) (cdr strs))))
+
+  (define (fold-left f init xs)
+    (if (null? xs) init (fold-left f (f init (car xs)) (cdr xs))))
 
   ;;; ================================================================
   ;;; Calling
   ;;; ================================================================
 
-  (define (find-specialization! f key wrt-names bindings)
-    ;; The specialization for KEY and WRT-NAMES, moved to the front, or a
-    ;; new one.
+  (define (find-specialization! f key wrt-names bindings observed)
+    ;; The specialization for KEY, WRT-NAMES and OBSERVED, moved to the
+    ;; front, or a new one.
     (let* ((specs (ssa-function-specs f))
            (hit (find (lambda (s) (and (equal? (spec-key s) key)
-                                       (equal? (spec-wrt-names s) wrt-names)))
+                                       (equal? (spec-wrt-names s) wrt-names)
+                                       (equal? (spec-observed s) observed)))
                       specs)))
       (if hit
           (begin (ssa-function-specs-set! f (cons hit (delete hit specs eq?))) hit)
@@ -338,7 +473,7 @@
                       (error 'ssa-function-call
                              "a function with its own context has one specialization; arguments differ"
                              (ssa-function-name f) key (spec-key (car specs)))))
-                 (s (compile-specialization f key wrt-names bindings))
+                 (s (compile-specialization f key wrt-names bindings observed))
                  (specs (cons s specs))
                  (limit (ssa-function-max-specializations f)))
             (ssa-function-specs-set! f (if (and limit (> (length specs) limit))
@@ -379,66 +514,419 @@
                             b))))
           (copy-concrete-array-into m buffer))))
 
-  (define (ssa-function-call f bindings #!key (cotangents '()) (copy? #f) (into '()))
-    "Runs F on BINDINGS, an association list from argument names to
-     concrete arrays, and returns two values: an association list from
-     output names to arrays, and one from the names of the differentiated
-     arguments to their gradients.  COTANGENTS gives an array for every
-     output named in the function's cotangents.  The arrays returned are
-     overwritten by the next call of the same specialization unless COPY?
-     is true.  INTO is an association list from output names to typed
-     vectors: those outputs are copied, in row-major order, into the
-     given vectors, and are returned as arrays over them."
-    (let* ((key (binding-key bindings))
-           (wrt-names (filter (ssa-function-wrt f) (map car key)))
-           (spec (find-specialization! f key wrt-names bindings))
-           (program (spec-program spec))
-           (constants (ssa-program-constants program))
-           (ctx (spec-ctx spec)))
-      ;; Bind the arguments.
-      (for-each (lambda (b)
-                  (let ((cid (cdr (assq (car b) (spec-arg-cids spec)))))
-                    (when cid
-                      (hash-table-set! constants cid (staged spec (car b) (cdr b))))))
-                bindings)
-      ;; Bind the cotangents.
-      (for-each (lambda (s)
-                  (let ((c (assq (car s) cotangents)))
-                    (unless c
-                      (error 'ssa-function-call "missing cotangent for output" (car s)))
-                    (let ((m (cdr c))
-                          (expected (hash-table-ref/default constants (cdr s) #f)))
-                      (unless (and (concrete-array? m)
-                                   (equal? (morph-shape m) (morph-shape expected))
-                                   (eq? (morph-dtype m) (morph-dtype expected)))
-                        (error 'ssa-function-call "cotangent shape or dtype differs from its output"
-                               (car s)))
-                      (hash-table-set! constants (cdr s) (staged spec (car s) m)))))
-                (spec-seed-cids spec))
-      (let* ((mode (context-mode ctx))
-             (t0 (now-ms))
-             (results (list->vector (ssa-realize/ctx ctx program)))
-             (dt (- (now-ms) t0)))
-        (unless (eq? mode 'replay)
-          (finalize-context! ctx))
-        (reset-context! ctx)
-        (cond ((not (spec-trace-ms spec)) (spec-trace-ms-set! spec dt))
-              ((not (spec-first-replay-ms spec)) (spec-first-replay-ms-set! spec dt)))
-        (spec-calls-set! spec (+ 1 (spec-calls spec)))
-        (let ((result (lambda (m) (if copy? (copy-concrete-array m) m))))
-          (values (map (lambda (o)
-                         (let ((m (vector-ref results (cdr o)))
-                               (dest (assq (car o) into)))
-                           (cons (car o)
-                                 (if dest
-                                     (copy-concrete-array-into m (cdr dest))
-                                     (result m)))))
-                       (spec-outputs spec))
-                  (map (lambda (g)
-                         (cons (car g) (if (integer? (cdr g))
-                                           (result (vector-ref results (cdr g)))
-                                           (cdr g))))
-                       (spec-grads spec)))))))
+  ;;; ================================================================
+  ;;; Where a call runs
+  ;;; ================================================================
+
+  ;; The device backend that runs calls on device dev, or #f.
+  (define (backend-for dev)
+    (let ((b (current-device-backend)))
+      (and b (device-backend-residency? b) (eq? (device-backend-device b) dev) b)))
+
+  (define (value-text v)
+    (if (device-array? v)
+        (sprintf "~a ~a on ~a" (device-array-dtype v) (device-array-shape v) (device-name (device-array-device v)))
+        (sprintf "a host array ~a ~a" (morph-dtype v) (shape-list v))))
+
+  ;; The device a call with BINDINGS runs on, and the problems that keep it
+  ;; from running: (values device problems).  The device is that of the
+  ;; device arrays bound, or the host device when none is.
+  (define (call-device f bindings)
+    (let* ((das (filter (lambda (b) (device-array? (cdr b))) bindings))
+           (dead (filter-map
+                  (lambda (b)
+                    (let* ((da (cdr b)) (st (device-array-state da)))
+                      (and (not (eq? st 'live))
+                           (let ((kind (cond ((eq? st 'freed) 'freed)
+                                             ((eq? (car st) 'consumed) 'consumed)
+                                             (else 'failed-input))))
+                             (make-problem (car b) kind "a live device array"
+                                           (device-array-state-text da)
+                                           (device-array-origin-text da))))))
+                  das))
+           (devices (delete-duplicates (map (lambda (b) (device-array-device (cdr b))) das) eq?))
+           (dev (if (pair? devices) (car devices) (host-device))))
+      (cond
+       ((> (length devices) 1)
+        (values dev
+                (append dead
+                        (map (lambda (b)
+                               (make-problem (car b) 'wrong-device "all arguments on one device"
+                                             (device-name (device-array-device (cdr b)))
+                                             (device-array-history-text (cdr b))))
+                             das))))
+       ((or (host-device? dev) (backend-for dev)) (values dev dead))
+       (else
+        (values dev
+                (append dead
+                        (map (lambda (b)
+                               (make-problem (car b) 'no-backend
+                                             (sprintf "no device backend registered for ~a runs this function, so it would run on the host; device-get makes a host array"
+                                                      (device-name dev))
+                                             (device-name dev) (device-array-history-text (cdr b))))
+                             (filter (lambda (b) (device-array-live? (cdr b))) das))))))))
+
+  (define (problems-message f problems)
+    (let ((n (length (delete-duplicates (map problem-argument problems) eq?))))
+      (if (eq? (problem-kind (car problems)) 'wrong-device)
+          (sprintf "~a: the arguments are on several devices, but a call runs on one: ~a."
+                   (ssa-function-name f)
+                   (string-join (map (lambda (p) (sprintf "~a is on ~a (~a)" (problem-argument p)
+                                                          (problem-found p) (problem-history p)))
+                                     (filter (lambda (p) (eq? (problem-kind p) 'wrong-device)) problems))
+                                "; "))
+          (sprintf "~a: ~a cannot be used: ~a."
+                   (ssa-function-name f)
+                   (if (= n 1) "1 argument" (sprintf "~a arguments" n))
+                   (string-join (map problem-text problems) "; ")))))
+
+  (define (check-call f bindings)
+    ;; The device the call runs on, after signalling every problem with
+    ;; its bindings in one condition.
+    (let-values (((dev problems) (call-device f bindings)))
+      (when (pair? problems)
+        (device-array-error 'ssa-function-call (ssa-function-name f) (problem-kind (car problems))
+                            problems (problems-message f problems)))
+      dev))
+
+  ;;; ================================================================
+  ;;; Calling
+  ;;; ================================================================
+
+  (define (placeholder spec name shape dtype)
+    ;; A zero array for NAME, bound in place of a device array while the
+    ;; host traces a call that runs on another device.
+    (let ((k (cons 'placeholder name)))
+      (or (hash-table-ref/default (spec-staging spec) k #f)
+          (let ((z (zero-array shape dtype)))
+            (hash-table-set! (spec-staging spec) k z)
+            z))))
+
+  (define (check-names who kind names known)
+    (for-each (lambda (n)
+                (unless (memq n known)
+                  (error who (sprintf "~a ~a is not one of ~a" kind n known))))
+              names))
+
+  ;; Runs one call of F and returns three values: the outputs, the
+  ;; gradients and the completion.  Each output is a host array, a device
+  ;; array (KEEP, donated outputs, and every output when ASYNC? and not in
+  ;; FETCH) or an array future (FETCH); each gradient a host array, or a
+  ;; device array with KEEP-GRADIENTS or ASYNC?.
+  (define (run-call who f bindings cotangents copy? into keep keep-gradients fetch observe async?)
+    (let ((dev (check-call f bindings)))
+      (check-names who "observed output" observe (ssa-function-observe f))
+      (let* ((key (binding-key bindings))
+             (wrt-names (filter (ssa-function-wrt f) (map car key)))
+             (observed (filter (lambda (o) (memq o observe)) (ssa-function-observe f)))
+             (spec (find-specialization! f key wrt-names bindings observed))
+             (program (spec-program spec))
+             (constants (ssa-program-constants program))
+             (ctx (spec-ctx spec))
+             (n (+ 1 (ssa-function-calls f)))
+             (fname (ssa-function-name f))
+             (on-host? (host-device? dev))
+             (out-names (map car (spec-outputs spec)))
+             (donated (map car (ssa-function-donate f)))
+             (_ (begin (check-names who "output" keep out-names)
+                       (check-names who "output" fetch out-names)))
+             (kept? (lambda (o) (or (memq o keep) (memq o donated) (and async? (not (memq o fetch))))))
+             (keep-grads? (or keep-gradients async?)))
+        (ssa-function-calls-set! f n)
+        ;; Bind the arguments: a host array, or the contents of a device
+        ;; array on the host, or a placeholder for one on another device.
+        (for-each (lambda (b)
+                    (let ((cid (cdr (assq (car b) (spec-arg-cids spec)))) (v (cdr b)))
+                      (when cid
+                        (hash-table-set! constants cid
+                                         (cond ((not (device-array? v)) (staged spec (car b) v))
+                                               (on-host? (staged spec (car b) (device-array-backing v)))
+                                               (else (placeholder spec (car b) (device-array-shape v)
+                                                                  (device-array-dtype v))))))))
+                  bindings)
+        ;; Bind the cotangents.
+        (for-each (lambda (s)
+                    (let ((c (assq (car s) cotangents)))
+                      (unless c
+                        (error who "missing cotangent for output" (car s)))
+                      (let* ((m (let ((v (cdr c)))
+                                  (cond ((and (device-array? v) (host-device? (device-array-device v)))
+                                         (device-array-backing v))
+                                        ((device-array? v)
+                                         (error who (sprintf "the cotangent for ~a must be a host array or a device array on the host" (car s))))
+                                        (else v))))
+                             (expected (hash-table-ref/default constants (cdr s) #f)))
+                        (unless (and (concrete-array? m)
+                                     (equal? (morph-shape m) (morph-shape expected))
+                                     (eq? (morph-dtype m) (morph-dtype expected)))
+                          (error who "cotangent shape or dtype differs from its output" (car s)))
+                        (hash-table-set! constants (cdr s) (staged spec (car s) m)))))
+                  (spec-seed-cids spec))
+        (let* ((grad-positions (filter-map (lambda (g) (and (integer? (cdr g)) g)) (spec-grads spec)))
+               (request
+                (and (not on-host?)
+                     (make-call-request
+                      fname n
+                      (filter-map (lambda (b)
+                                    (let ((cid (cdr (assq (car b) (spec-arg-cids spec)))))
+                                      (and cid (device-array? (cdr b)) (list cid (car b) (cdr b)))))
+                                  bindings)
+                      (append (filter-map (lambda (o) (and (kept? (car o))
+                                                           (cons (cdr o) (list 'output fname (car o) n))))
+                                          (spec-outputs spec))
+                              (if keep-grads?
+                                  (map (lambda (g) (cons (cdr g) (list 'gradient fname (car g) n))) grad-positions)
+                                  '()))
+                      (filter-map (lambda (o) (and (memq (car o) fetch) (not (kept? (car o))) (cdr o)))
+                                  (spec-outputs spec))
+                      (filter-map (lambda (p)
+                                    (let ((cid (cdr (assq (cdr p) (spec-arg-cids spec))))
+                                          (pos (cdr (assq (car p) (spec-outputs spec)))))
+                                      (and cid (device-array? (cdr (assq (cdr p) bindings))) (cons pos cid))))
+                                  (ssa-function-donate f))
+                      (not async?) #f #f)))
+               (results (run-program! who f spec ctx program request))
+               (completion (or (and request (call-request-completion request))
+                               (completed-completion (sprintf "~a call ~a on ~a" fname n (device-name dev)) dev)))
+               ;; A host array the caller receives: in place, a copy, or
+               ;; copied into a vector of INTO.
+               (host-result (lambda (m) (if copy? (copy-concrete-array m) m)))
+               ;; A host array that is kept goes to the call's device.
+               (as-kept (lambda (m origin)
+                          (if (device-array? m)
+                              m
+                              (make-device-array dev (device-backing-upload dev m)
+                                                 (shape-list m) (morph-dtype m) origin))))
+               (as-fetched (lambda (m)
+                             (if (array-future? m)
+                                 m
+                                 (let ((c (copy-concrete-array m)))
+                                   (make-array-future (host-device) (lambda () #t) (lambda () c)
+                                                      "an output copied to the host")))))
+               (outputs
+                (map (lambda (o)
+                       (let ((m (vector-ref results (cdr o))) (name (car o)))
+                         (cons name
+                               (cond ((kept? name) (as-kept m (list 'output fname name n)))
+                                     ((memq name fetch) (as-fetched m))
+                                     ((assq name into) => (lambda (d) (copy-concrete-array-into m (cdr d))))
+                                     (else (host-result m))))))
+                     (spec-outputs spec)))
+               (gradients
+                (map (lambda (g)
+                       (let ((m (if (integer? (cdr g)) (vector-ref results (cdr g)) (cdr g))))
+                         (cons (car g)
+                               (if keep-grads?
+                                   (as-kept m (list 'gradient fname (car g) n))
+                                   (if (integer? (cdr g)) (host-result m) m)))))
+                     (spec-grads spec))))
+          ;; The device arrays bound to donated arguments now belong to the
+          ;; call.
+          (for-each (lambda (p)
+                      (let ((b (assq (cdr p) bindings)))
+                        (when (and b (device-array? (cdr b)) (device-array-live? (cdr b)))
+                          (device-array-consume! (cdr b) fname n (cdr p)))))
+                    (ssa-function-donate f))
+          (values outputs gradients completion)))))
+
+  (define (run-program! who f spec ctx program request)
+    ;; Runs PROGRAM in CTX and returns the vector of its outputs.  With a
+    ;; call request, the call runs on the request's device: a first call
+    ;; traces on the host with placeholders and then runs as the first
+    ;; replay, so that the device sees the real call.
+    (let ((once (lambda ()
+                  (let* ((mode (context-mode ctx))
+                         (t0 (now-ms))
+                         (results (list->vector
+                                   (if (and request (eq? mode 'replay))
+                                       (parameterize ((current-call-request request))
+                                         (ssa-realize/ctx ctx program))
+                                       (ssa-realize/ctx ctx program))))
+                         (dt (- (now-ms) t0)))
+                    (unless (eq? mode 'replay) (finalize-context! ctx))
+                    (reset-context! ctx)
+                    (cond ((not (spec-trace-ms spec)) (spec-trace-ms-set! spec dt))
+                          ((not (spec-first-replay-ms spec)) (spec-first-replay-ms-set! spec dt)))
+                    (values results mode)))))
+      (let-values (((results mode) (once)))
+        (let-values (((results mode) (if (and request (not (eq? mode 'replay))) (once) (values results mode))))
+          (when request
+            (let ((dp (ssa-program-device-plan program)))
+              (unless (and dp (device-backend-residency? (car dp)))
+                (device-array-error
+                 who (ssa-function-name f) 'no-backend '()
+                 (sprintf "~a: the device backend for ~a did not take this function's plan, so the call cannot run on that device; device-get makes host arrays, which run on the host."
+                          (ssa-function-name f) (device-name (device-backend-device (current-device-backend))))))))
+          (spec-calls-set! spec (+ 1 (spec-calls spec)))
+          results))))
+
+  (define (ssa-function-call f bindings #!key (cotangents '()) (copy? #f) (into '())
+                             (keep '()) (keep-gradients #f) (fetch '()) (observe '()))
+    "Runs F on BINDINGS, an association list from argument names to arrays
+     or device arrays, and returns two values: an association list from
+     output names to their values, and one from the names of the
+     differentiated arguments to their gradients.  The call waits for its
+     work.
+
+     An output is a host array unless it is named in KEEP or donated, when
+     it is a device array on the call's device, or named in FETCH, when it
+     is an array future (see device-array.scm).  With KEEP-GRADIENTS true
+     the gradients are device arrays too.  OBSERVE names observed outputs
+     to compute.  COTANGENTS gives an array for every output named in the
+     function's cotangents.  Host arrays returned are overwritten by the
+     next call of the same specialization unless COPY? is true.  INTO is
+     an association list from output names to typed vectors: those outputs
+     are copied, in row-major order, into the given vectors, and are
+     returned as arrays over them."
+    (let-values (((outputs gradients completion)
+                  (run-call 'ssa-function-call f bindings cotangents copy? into keep keep-gradients fetch
+                            observe #f)))
+      (block-until-ready! completion)
+      (values outputs gradients)))
+
+  (define (ssa-function-call/async f bindings #!key (cotangents '()) (fetch '()) (observe '()))
+    "Runs F on BINDINGS as ssa-function-call does, without waiting for its
+     work, and returns three values: the outputs, each a device array on
+     the call's device or, when named in FETCH, an array future; the
+     gradients, as device arrays; and the completion of the call (see
+     block-until-ready!)."
+    (run-call 'ssa-function-call/async f bindings cotangents #f '() '() #t fetch observe #t))
+
+  ;;; ================================================================
+  ;;; Loops
+  ;;; ================================================================
+
+  (define (frozen-function f until-arg)
+    ;; The variant of F in which every donated output is
+    ;; where(until, argument, output), with until the value of the argument
+    ;; UNTIL-ARG: once the stop condition holds, iterations leave the state
+    ;; as it is.
+    (or (let ((e (assq until-arg (ssa-function-loop-fns f)))) (and e (cdr e)))
+        (let* ((build (ssa-function-build f))
+               (donate (ssa-function-donate f))
+               (g (make-ssa-function
+                   (lambda (args)
+                     (let ((outs (build args))
+                           (stop (var-value (cdr (assq until-arg args)))))
+                       (map (lambda (o)
+                              (let ((p (assq (car o) donate)))
+                                (if p
+                                    (cons (car o) (var-where stop (cdr (assq (cdr p) args)) (as-variable (cdr o))))
+                                    o)))
+                            outs)))
+                   name: (ssa-function-name f) donate: donate
+                   max-specializations: (ssa-function-max-specializations f))))
+          (ssa-function-loop-fns-set! f (cons (cons until-arg g) (ssa-function-loop-fns f)))
+          g)))
+
+  (define (stop-flag? arr)
+    ;; True when the first element of the host array ARR is not zero.
+    (cases array-morphism arr
+      (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+        (not (zero? (typed-vector-ref data dtype offset))))
+      (else #f)))
+
+  (define (ssa-function-loop f bindings #!key (until #f) (steps #f) (max-steps #f) (on-limit 'error)
+                             (keep '()) (fetch '()))
+    "Calls F again and again, starting from BINDINGS, and returns two
+     values: the outputs of the last iteration and a completion.  After
+     each iteration, every donated output (see make-ssa-function) becomes
+     the argument it is donated to; the other arguments stay bound.
+
+     With UNTIL, the name of an output that must be donated to an argument
+     (for example (done . done)), the loop stops after the first iteration
+     whose UNTIL output has a first element that is not zero.  It runs a
+     variant of F in which each donated output keeps its argument's value
+     where UNTIL's argument is not zero, so that iterations after the stop
+     change nothing.  MAX-STEPS bounds such a loop: reaching it signals a
+     device-array condition of kind loop-limit, or with ON-LIMIT 'stop ends
+     the loop normally.  With STEPS and no UNTIL, the loop runs exactly
+     STEPS iterations.
+
+     The donated outputs and the outputs in KEEP are device arrays; those
+     in FETCH array futures; the others host arrays.  The outputs also hold
+     loop-iterations, a device array of one s64 element: the number of
+     iterations run."
+    (let* ((fname (ssa-function-name f))
+           (donate (ssa-function-donate f))
+           (fail (lambda (message)
+                   (device-array-error 'ssa-function-loop fname 'loop '() (sprintf "~a: ~a" fname message)))))
+      (when (null? donate)
+        (fail "a loop needs donated outputs (donate: in make-ssa-function), which carry its state from one iteration to the next"))
+      (unless (or until steps)
+        (fail "a loop needs until: (an output that says when to stop) or steps: (a number of iterations)"))
+      (when (and until (not (assq until donate)))
+        (fail (sprintf "the until: output ~a must be donated to an argument, for example (~a . ~a), so that the loop's state includes it"
+                       until until until)))
+      (when (and steps (not (and (exact-integer? steps) (>= steps 0))))
+        (fail (sprintf "steps: must be a non-negative integer, not ~s" steps)))
+      (unless (memq on-limit '(error stop))
+        (fail (sprintf "on-limit: must be error or stop, not ~s" on-limit)))
+      (let* ((g (if until (frozen-function f (cdr (assq until donate))) f))
+             (limit (or (and until max-steps) steps))
+             (kept (append (map car donate) keep fetch)))
+        (let loop ((bindings bindings) (i 0) (last #f))
+          (cond
+           ((and limit (= i limit) (or (not until) (eq? on-limit 'stop) (= i 0)))
+            (finish-loop f last bindings i fetch))
+           ((and limit (= i limit))
+            (device-array-error
+             'ssa-function-loop fname 'loop-limit '()
+             (sprintf "~a: the loop did not stop within ~a iterations: its until: output ~a stayed 0. Pass on-limit: 'stop to end such a loop without an error."
+                      fname limit until)))
+           (else
+            (let-values (((outputs gradients completion)
+                          (run-call 'ssa-function-loop g bindings '() #f '() kept #f '() '() #f)))
+              (let ((next (map (lambda (b)
+                                 (let ((p (find (lambda (p) (eq? (cdr p) (car b))) donate)))
+                                   (if p (cons (car b) (cdr (assq (car p) outputs))) b)))
+                               bindings)))
+                (if (and until (stop-flag? (device-get (cdr (assq until outputs)))))
+                    (finish-loop f outputs next (+ i 1) fetch)
+                    (loop next (+ i 1) outputs))))))))))
+
+  (define (finish-loop f outputs bindings iterations fetch)
+    ;; The outputs of a loop that ran ITERATIONS iterations, and its
+    ;; completion.
+    (let* ((fname (ssa-function-name f))
+           (dev (let ((d (find device-array? (map cdr (or outputs bindings)))))
+                  (if d (device-array-device d) (host-device))))
+           (count (device-put (make-morphism (s64vector iterations) '(1) 's64) dev))
+           (outs (map (lambda (o)
+                        (let ((v (cdr o)))
+                          (when (device-array? v)
+                            (device-array-origin-set! v (list 'loop-output fname (car o) iterations)))
+                          (cons (car o)
+                                (if (and (memq (car o) fetch) (device-array? v)) (device-get-async v) v))))
+                      (or outputs '()))))
+      (values (append outs (list (cons 'loop-iterations count)))
+              (completed-completion (sprintf "a loop of ~a, ~a iterations, on ~a" fname iterations (device-name dev))
+                                    dev))))
+
+  (define (ssa-function-check-bindings f bindings)
+    "What a call of F with BINDINGS would do with each argument, without
+     running it: for each argument, in order, an association list of
+     (argument . name), (value . host-array or device-array), (device . the
+     name of the value's device, or host for a host array), (history . the
+     device array's history, or #f), and (action . a): bound (used where
+     it is), uploaded (a host array copied to the call's device), consumed
+     (a device array donated to the call) or rejected, with (reason . text)
+     for a rejected argument."
+    (let-values (((dev problems) (call-device f bindings)))
+      (map (lambda (b)
+             (let* ((name (car b)) (v (cdr b))
+                    (p (find (lambda (p) (eq? (problem-argument p) name)) problems))
+                    (da? (device-array? v)))
+               `((argument . ,name)
+                 (value . ,(if da? 'device-array 'host-array))
+                 (device . ,(if da? (device-name (device-array-device v)) "host"))
+                 (history . ,(and da? (device-array-history-text v)))
+                 (action . ,(cond (p 'rejected)
+                                  ((and (not da?) (not (host-device? dev))) 'uploaded)
+                                  ((and da? (memq name (map cdr (ssa-function-donate f)))) 'consumed)
+                                  (else 'bound)))
+                 ,@(if p `((reason . ,(problem-text p))) '()))))
+           bindings)))
 
   ;;; ================================================================
   ;;; Inspection

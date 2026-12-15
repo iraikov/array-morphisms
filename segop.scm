@@ -194,6 +194,21 @@
    device-backend-compile
    device-backend-execute
    device-backend-stats
+   device-backend-device
+   device-backend-residency?
+   make-call-request
+   call-request?
+   call-request-function
+   call-request-call
+   call-request-bindings
+   call-request-keep
+   call-request-fetch
+   call-request-donations
+   call-request-wait?
+   call-request-loop
+   call-request-completion
+   call-request-completion-set!
+   current-call-request
    current-device-backend
    register-device-backend!
    unregister-device-backend!
@@ -2131,22 +2146,71 @@
 ;;            output specs read.
 ;;   stats:   (stats device-plan) returns an alist for replay-plan-stats,
 ;;            or the backend has no stats (#f).
+;;   device:  the device the backend runs on (see device-array.scm), or #f.
+;;   residency?: true for a backend that takes device arrays as arguments
+;;            and returns outputs as device arrays.  Its execute takes a
+;;            third argument, the call request of the call (see
+;;            make-call-request).  It reads the request's device arrays in
+;;            place of the constants they are bound to, and returns, at the
+;;            values of the outputs the request keeps, device arrays on its
+;;            device made with the origins the request gives, and at those
+;;            of the outputs it fetches, array futures.
 (define-record-type device-backend
-  (%make-device-backend name compile execute stats)
+  (%make-device-backend name compile execute stats device residency?)
   device-backend?
   (name device-backend-name)
   (compile device-backend-compile)
   (execute device-backend-execute)
-  (stats device-backend-stats))
+  (stats device-backend-stats)
+  (device device-backend-device)
+  (residency? device-backend-residency?))
 
-(define (make-device-backend name compile execute #!key (stats #f))
+(define (make-device-backend name compile execute #!key (stats #f) (device #f) (residency? #f))
   "A device backend called name; see the record definition for compile,
-   execute and stats."
+   execute, stats, device and residency?."
   (unless (and (procedure? compile) (procedure? execute))
     (error 'make-device-backend "compile and execute must be procedures" compile execute))
   (unless (or (not stats) (procedure? stats))
     (error 'make-device-backend "stats must be a procedure or #f" stats))
-  (%make-device-backend name compile execute stats))
+  (when (and residency? (not device))
+    (error 'make-device-backend "a backend that takes device arrays must name its device" name))
+  (%make-device-backend name compile execute stats device residency?))
+
+;; What one call asks of a backend that takes device arrays.
+;;   function    the name of the function called, for histories and messages
+;;   call        the number of the call
+;;   bindings    a list of (cid name device-array): the device array bound
+;;               to each constant of the program, with the argument's name
+;;   keep        a list of (k . origin): the outputs to return as device
+;;               arrays, each with the history origin of its array (see
+;;               make-device-array).  k indexes the program's outputs; the
+;;               backend finds the value of output k through the program's
+;;               output specs (ssa-program-output-specs)
+;;   fetch       a list of indices k of outputs to return as array futures
+;;   donations   a list of (k . cid): output k may be written into the
+;;               buffer of the device array bound to cid, which the call
+;;               consumes
+;;   wait?       true when the call waits for its work before returning
+;;   loop        #f, or the description of a device loop
+;;   completion  set by the backend: the completion of the call, or #f when
+;;               the call has finished
+(define-record-type call-request
+  (make-call-request function call bindings keep fetch donations wait? loop completion)
+  call-request?
+  (function call-request-function)
+  (call call-request-call)
+  (bindings call-request-bindings)
+  (keep call-request-keep)
+  (fetch call-request-fetch)
+  (donations call-request-donations)
+  (wait? call-request-wait?)
+  (loop call-request-loop)
+  (completion call-request-completion call-request-completion-set!))
+
+;; The call request of the replay that runs now, read by the replay of a
+;; program whose device plan belongs to a backend that takes device
+;; arrays; #f outside such calls.
+(define current-call-request (make-parameter #f))
 
 (define current-device-backend
   (make-parameter #f (lambda (b)

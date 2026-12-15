@@ -1765,7 +1765,7 @@
                        (fr (cond ((and (pair? op) (eq? (car op) 'reduce))
                                   (binding-frame-rank (ssa-binding-meta b)))
                                  ((memq op '(add sub mul div pow negate abs sqrt exp log sin cos
-                                             tan relu sigmoid tanh cast map))
+                                             tan relu sigmoid tanh cast map where))
                                   (fold max 0 (map val-frame-rank (ssa-binding-inputs b))))
                                  (else 0))))
                   (when (> fr 0) (env-builder-extend! frame-eb (ssa-binding-name b) fr))))
@@ -1810,6 +1810,7 @@
                      gather gather-along reduce-by-index reduce-by-index-along))
           (car in-dtypes))
          ((memq op '(gt lt ge le eq)) 'f64)
+         ((eq? op 'where) (promote-types (cadr in-dtypes) (caddr in-dtypes)))
          ((memq op '(negate abs floor ceiling sqrt exp log sin cos tan relu sigmoid tanh))
           (infer-unary-dtype op (car in-dtypes)))
          (else dtype))))
@@ -2183,6 +2184,21 @@
                                         `((combiner . ,*))))
                        (dx      (emit-reduce-sum-to! dx-raw g-shape x-shape dtype)))
                   (accumulate-input-adjoint! x-val dx)))
+
+               ;; where(c, a, b) -- da = reduce-sum-to(where(c, g, 0), shape-a);
+               ;; db = reduce-sum-to(where(c, 0, g), shape-b); c gets none.
+               ;; The selections copy g, so the gradient is exact.
+               ((eq? op 'where)
+                (let* ((c-val (list-ref inputs 0))
+                       (a-val (list-ref inputs 1))
+                       (b-val (list-ref inputs 2))
+                       (zero  (emit-const! 0.0 (vector) dtype)))
+                  (let* ((ga (emit! 'where (list c-val g-val zero) g-shape dtype `((body . ,where-body))))
+                         (da (emit-reduce-sum-to! ga g-shape (val-shape a-val) dtype (val-frame-rank a-val))))
+                    (accumulate-input-adjoint! a-val da))
+                  (let* ((gb (emit! 'where (list c-val zero g-val) g-shape dtype `((body . ,where-body))))
+                         (db (emit-reduce-sum-to! gb g-shape (val-shape b-val) dtype (val-frame-rank b-val))))
+                    (accumulate-input-adjoint! b-val db))))
 
                ;; relu(x) -- dx = g * heaviside(x)
                ;; Decomposed as: hx = relu-deriv(x); dx = mul(g, hx)
@@ -2732,6 +2748,8 @@
                      aux: (list-tail inputs (- (length inputs) k)))))
       ((memq op '(gt lt ge le eq))
        (create-comparison-morphism op (car inputs) (cadr inputs)))
+      ((eq? op 'where)
+       (morph-where (car inputs) (cadr inputs) (caddr inputs)))
       ((eq? op 'transpose)
        (let ((perm (cdr (assq 'perm meta))))
          (morph-transpose (car inputs) perm)))
@@ -3046,11 +3064,11 @@
              (new-strs (compute-strides shape))
              (rank     (vector-length shape)))
          (cond
-          ((and (<= rank 4) (lookup-copy-kernel (active-activation-backend) dtype))
+          ((and (<= 1 rank 4) (lookup-copy-kernel (active-activation-backend) dtype))
            => (lambda (kernel) (kernel data offset shape strides new-data)))
-          ((and (eq? dtype 'f32) (<= rank 4))
+          ((and (eq? dtype 'f32) (<= 1 rank 4))
            (%copy-concrete-array-fast-f32 data shape strides offset new-data))
-          ((and (eq? dtype 'f64) (<= rank 4))
+          ((and (eq? dtype 'f64) (<= 1 rank 4))
            (%copy-concrete-array-fast-f64 data shape strides offset new-data))
           (else
            (%copy-concrete-array-slow data shape strides offset dtype new-data size)))
@@ -3649,22 +3667,30 @@
        (let* ((plan  (ssa-program-replay-plan prog))
               (pool  (morphism-context-pool ctx))
               (dev   (ssa-program-device-plan prog))
-              (vals  (if dev
-                         ((device-backend-execute (car dev)) (cdr dev) constants)
-                         (execute-replay-plan plan pool constants)))
+              (vals  (cond ((not dev) (execute-replay-plan plan pool constants))
+                           ((device-backend-residency? (car dev))
+                            ((device-backend-execute (car dev)) (cdr dev) constants (current-call-request)))
+                           (else ((device-backend-execute (car dev)) (cdr dev) constants))))
               ;; output-specs pre-computed by compile-replay-plan: list of
               ;; (integer | (pos . buffer) | concrete-array) -- no hash-table
               ;; rebuild per step.
               (specs (ssa-program-output-specs prog)))
            (time-instr 'ri-output-mapping
              (map (lambda (spec)
+                    ;; A value that is not a host array (a device array or
+                    ;; an array future from a backend that keeps values on
+                    ;; its device) is returned as it is.
                     (cond
                      ((integer? spec)
                       (let ((v (vector-ref vals spec)))
-                        (if (concrete-row-major? v) v (copy-concrete-array v))))
+                        (cond ((not (array-morphism? v)) v)
+                              ((concrete-row-major? v) v)
+                              (else (copy-concrete-array v)))))
                      ((pair? spec)
                       (let ((v (vector-ref vals (car spec))))
-                        (if (concrete-row-major? v) v (copy-concrete-array-into v (cdr spec)))))
+                        (cond ((not (array-morphism? v)) v)
+                              ((concrete-row-major? v) v)
+                              (else (copy-concrete-array-into v (cdr spec))))))
                      (else spec)))   ; const-ref: direct concrete-array from constants
                   specs)))))
 

@@ -18,6 +18,8 @@
                 morph-cast cast-combiner
                 ;; Comparisons
                 morph> morph< morph= morph>= morph<=
+                ;; Selection, and the minimum, maximum and clamp built on it
+                morph-where morph-max morph-min morph-clamp where-body
                 ;; Higher-order
                 morph-map morph-reduce
                 ;; Scans
@@ -482,6 +484,59 @@
    
    Returns morphism with values 0.0 (false) or 1.0 (true)"
   (create-comparison-morphism 'le m1 m2))
+
+;;; ============================================================================
+;;; Selection
+;;; ============================================================================
+
+;; The segop body of a selection: input 1 where input 0 is not zero, else
+;; input 2.  A NaN condition is not zero.
+(define where-body '(if (= (in 0) 0.0) (in 2) (in 1)))
+
+(define (where-combiner c a b) (if (= c 0) b a))
+
+;; An index function that reads an input of shape shape at the point of a
+;; result of shape result-shape, by NumPy broadcasting.
+(define (broadcast-input-fn shape result-shape)
+  (let ((rank-diff (- (vector-length result-shape) (vector-length shape))))
+    (lambda (result-idx)
+      (map (lambda (idx dim) (if (= dim 1) 0 idx))
+           (if (> rank-diff 0) (drop result-idx rank-diff) result-idx)
+           (vector->list shape)))))
+
+(define (morph-where c a b)
+  "Element-wise selection: the element of a where c is not zero, and the
+   element of b where it is, with c, a and b broadcast together.  The
+   result has the promoted dtype of a and b.  Each element is copied, not
+   computed, so the selection is exact for every value, infinities and
+   NaNs included.  A NaN in c selects a."
+  (for-each (lambda (m) (unless (array-morphism? m) (error 'morph-where "operand is not an array morphism" m)))
+            (list c a b))
+  (let* ((sc (get-morphism-shape c)) (sa (get-morphism-shape a)) (sb (get-morphism-shape b))
+         (shape (broadcast-shapes (broadcast-shapes sc sa) sb))
+         (dtype (promote-types (get-morphism-dtype a) (get-morphism-dtype b)))
+         (index-fn (make-compute-index-fn
+                    (list (broadcast-input-fn sc shape) (broadcast-input-fn sa shape) (broadcast-input-fn sb shape))
+                    where-combiner
+                    (list sc sa sb)))
+         (batch-axis (infer-binary-batch-axis (if (>= (get-morphism-batch-axis c) 0) c a)
+                                              (if (>= (get-morphism-batch-axis b) 0) b a))))
+    (morphism-expr (gensym 'morph-) 'where (list c a b) index-fn shape dtype
+                   `((body . ,where-body)) batch-axis)))
+
+(define (morph-max a b)
+  "The element-wise maximum of a and b, broadcast together: a where a >= b,
+   else b (so b where either is a NaN that compares false)."
+  (morph-where (morph>= a b) a b))
+
+(define (morph-min a b)
+  "The element-wise minimum of a and b: a where a <= b, else b."
+  (morph-where (morph<= a b) a b))
+
+(define (morph-clamp x lo hi)
+  "x limited to the range from lo to hi, element-wise: lo where x < lo,
+   hi where x > hi, else x."
+  (morph-where (morph< x lo) lo (morph-where (morph> x hi) hi x)))
 
 ;;; ============================================================================
 ;;; Higher-Order Morphisms

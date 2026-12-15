@@ -1,0 +1,402 @@
+;;; test-device-array.scm
+;;;
+;;; Tests for device arrays (array-morphisms-device-array) on the host
+;;; device and on a stand-in device, and for compiled SSA functions called
+;;; with device arrays: kept, fetched and donated outputs, calls that do
+;;; not wait, observed outputs, and the errors and checks of bindings.
+
+(import scheme (chicken base) (chicken format) (chicken condition) (chicken string) (chicken sort)
+        test
+        (only srfi-1 iota every list-tabulate filter find)
+        (only srfi-69 hash-table-set!)
+        srfi-4
+        datatype
+        yasos
+        array-morphisms-core
+        array-morphisms-basic-ops
+        array-morphisms-realization
+        (prefix array-morphisms-grad am:)
+        array-morphisms-ssa
+        array-morphisms-function
+        (only array-morphisms-segop make-device-backend current-device-backend call-request?
+              call-request-function call-request-call call-request-bindings call-request-keep
+              call-request-fetch call-request-donations call-request-wait?)
+        array-morphisms-device-array)
+
+;;;; ============================================================
+;;;; Helpers
+;;;; ============================================================
+
+(define (da-arr lst shape) (morph-from-list (map exact->inexact lst) (list->vector shape) 'f64))
+
+(define (da-seq n scale) (list-tabulate n (lambda (i) (* scale (sin (+ 1.0 (* 0.7 i)))))))
+
+(define (da-list m)
+  (cases array-morphism (realize m)
+    (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+      (map (lambda (i)
+             (exact->inexact
+              (typed-vector-ref data dtype
+                                (multi-to-linear-index (linear-to-multi-index i shape) strides offset))))
+           (iota (shape-size shape))))
+    (else (error 'da-list "not concrete" m))))
+
+(define (value-list v)
+  (cond ((device-array? v) (da-list (device-get v)))
+        ((array-future? v) (da-list (future-value v)))
+        (else (da-list v))))
+
+(define (error-of thunk)
+  "The condition thunk signals, or #f."
+  (handle-exceptions exn exn (thunk) #f))
+
+(define (message-of exn) (get-condition-property exn 'exn 'message ""))
+
+(define (sort-names names)
+  (sort names (lambda (a b) (string<? (symbol->string a) (symbol->string b)))))
+
+(define (find-entry name table)
+  (find (lambda (e) (eq? (cdr (assq 'argument e)) name)) table))
+
+(define (plain-message? m)
+  (and (string? m) (not (substring-index "cid-" m)) (not (substring-index "#<" m))))
+
+;; A stand-in device, distinct from the host, whose backings are host
+;; arrays of its own.  It counts the downloads of its arrays.
+(define mock-downloads 0)
+
+(define mock-device
+  (object
+   ((device? self) #t)
+   ((device-name self) "mock")
+   ((device-backing-upload self arr) (copy-concrete-array arr))
+   ((device-backing-zeros self shape dtype)
+    (device-get (device-zeros (host-device) shape dtype)))
+   ((device-backing-download self backing shape dtype into)
+    (set! mock-downloads (+ mock-downloads 1))
+    (if into (copy-concrete-array-into backing into) (copy-concrete-array backing)))
+   ((device-backing-download-async self backing shape dtype)
+    (set! mock-downloads (+ mock-downloads 1))
+    (let ((a (copy-concrete-array backing)))
+      (make-array-future self (lambda () #t) (lambda () a) "a copy from the stand-in device")))
+   ((device-backing-copy self backing shape dtype) (copy-concrete-array backing))))
+
+(define x0 (da-arr (da-seq 6 1.0) '(2 3)))
+(define w0 (da-arr (da-seq 12 0.5) '(3 4)))
+
+;; y = relu(x w), z = x + 1, and the sum of y as the loss.
+(define (make-f . keys)
+  (apply make-ssa-function
+         (lambda (args)
+           (let* ((x (cdr (assq 'x args))) (w (cdr (assq 'w args)))
+                  (y (am:var-relu (am:var-matmul x w))))
+             `((loss . ,(am:var-sum y)) (y . ,y)
+               (z . ,(am:var+ x (am:make-var (da-arr '(1 1 1 1 1 1) '(2 3)) #f))))))
+         name: 'f
+         keys))
+
+;;;; ============================================================
+;;;; Device arrays
+;;;; ============================================================
+
+(test-begin "device arrays")
+
+(test-group "device arrays on the host device"
+  (let ((x (device-put x0 (host-device) label: "batch")))
+    (test-assert "a device array is made" (device-array? x))
+    (test "its shape and dtype" '((2 3) f64) (list (device-array-shape x) (device-array-dtype x)))
+    (test-assert "it is on the host device" (host-device? (device-array-device x)))
+    (test-assert "it is ready" (ready? x))
+    (test "device-get returns its contents" (da-list x0) (value-list x))
+    (test "its description gives dtype, shape, device and history"
+          "f64 (2 3) on host, put on the device with label \"batch\"." (device-array-describe x))
+    (let* ((v (make-f64vector 6 0.0)) (got (device-get x into: v)))
+      (test "device-get into a vector" (da-list x0) (f64vector->list v)))
+    (let ((fut (device-get-async x)))
+      (test-assert "an array future" (array-future? fut))
+      (test "its value" (da-list x0) (da-list (future-value fut)))
+      (test-assert "the same array each time" (eq? (future-value fut) (future-value fut))))
+    (let ((c (device-copy x label: "ema")))
+      (test "a copy has the same contents" (da-list x0) (value-list c))
+      (test-assert "and its own history" (substring-index "copied with label \"ema\"" (device-array-describe c)))
+      (device-array-free! x)
+      (test "freeing the original leaves the copy" (da-list x0) (value-list c))
+      (let ((e (error-of (lambda () (device-get x)))))
+        (test "a freed array cannot be read" 'freed (and e (device-array-error-kind e)))
+        (test-assert "and the message says so" (and e (substring-index "freed" (message-of e)))))))
+  (test "zeros" '(0.0 0.0 0.0 0.0) (value-list (device-zeros (host-device) '(2 2) 'f64)))
+  (test-assert "a completion is ready, and waiting returns it"
+               (let ((c (completed-completion "test" (host-device)))) (and (ready? c) (eq? c (block-until-ready! c)))))
+  (test-assert "device-put refuses what is not a host array"
+               (error-of (lambda () (device-put 3 (host-device))))))
+
+;;;; ============================================================
+;;;; Calls with device arrays
+;;;; ============================================================
+
+(test-group "calls with device arrays"
+  (let* ((f (make-f wrt: '(w) loss: 'loss))
+         (host-out (let-values (((o g) (ssa-function-call f `((x . ,x0) (w . ,w0)) copy?: #t)))
+                     (list (da-list (cdr (assq 'y o))) (da-list (cdr (assq 'w g))))))
+         (x (device-put x0 (host-device)))
+         (w (device-put w0 (host-device))))
+    (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w)) keep: '(y) fetch: '(z))))
+      (test "device arrays bound give the results of host arrays" host-out
+            (list (value-list (cdr (assq 'y o))) (value-list (cdr (assq 'w g)))))
+      (test-assert "a kept output is a device array" (device-array? (cdr (assq 'y o))))
+      (test-assert "a fetched output is an array future" (array-future? (cdr (assq 'z o))))
+      (test-assert "other outputs are host arrays" (concrete-array? (cdr (assq 'loss o))))
+      (test-assert "a kept output's history names the output, the function and the call"
+                   (substring-index (sprintf "output y of f call ~a" (ssa-function-calls f))
+                                    (device-array-describe (cdr (assq 'y o)))))
+      (test-assert "the bound device arrays are still live" (and (device-array-live? x) (device-array-live? w))))
+    (let-values (((o g c) (ssa-function-call/async f `((x . ,x) (w . ,w)) fetch: '(loss))))
+      (test-assert "a call that does not wait returns device arrays"
+                   (every (lambda (e) (device-array? (cdr e))) (filter (lambda (e) (not (eq? (car e) 'loss))) o)))
+      (test-assert "and futures for fetched outputs" (array-future? (cdr (assq 'loss o))))
+      (test-assert "and device arrays for gradients" (device-array? (cdr (assq 'w g))))
+      (test-assert "and a completion" (and (completion? c) (ready? c)))
+      (test "the values are the same" host-out (list (value-list (cdr (assq 'y o))) (value-list (cdr (assq 'w g))))))
+    (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w)) keep-gradients: #t)))
+      (test-assert "keep-gradients returns gradients as device arrays" (device-array? (cdr (assq 'w g))))
+      (test-assert "their history names the argument"
+                   (substring-index "the gradient for argument w of f call" (device-array-describe (cdr (assq 'w g))))))
+    (test-assert "keep: names only outputs"
+                 (error-of (lambda () (ssa-function-call f `((x . ,x) (w . ,w)) keep: '(nothing)))))))
+
+(test-group "donation"
+  (let* ((f (make-f donate: '((z . x))))
+         (x (device-put x0 (host-device)))
+         (w (device-put w0 (host-device))))
+    (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w)))))
+      (test-assert "a donated output is a device array" (device-array? (cdr (assq 'z o))))
+      (test "with the output's values" (map (lambda (v) (+ v 1.0)) (da-list x0)) (value-list (cdr (assq 'z o))))
+      (test-assert "the argument's device array is consumed" (device-array-consumed? x))
+      (test-assert "its history names the call and the argument"
+                   (substring-index (sprintf "consumed by f call ~a (donated to argument x)" (ssa-function-calls f))
+                                    (device-array-describe x)))
+      (let ((e (error-of (lambda () (ssa-function-call f `((x . ,x) (w . ,w)))))))
+        (test "calling again with it is an error" 'consumed (and e (device-array-error-kind e)))
+        (test-assert "that names the argument and the call that consumed it"
+                     (and e (substring-index "x was consumed by f call" (message-of e))
+                          (substring-index "donated to argument x" (message-of e)))))
+      (let ((e (error-of (lambda () (device-get x)))))
+        (test-assert "reading it says how to keep the value"
+                     (and e (substring-index "fetch:" (message-of e)))))
+      ;; Threading: the donated output is the next call's argument.
+      (let-values (((o2 g2) (ssa-function-call f `((x . ,(cdr (assq 'z o))) (w . ,w)))))
+        (test "a donated output passed back as its argument" (map (lambda (v) (+ v 2.0)) (da-list x0))
+              (value-list (cdr (assq 'z o2))))))
+    (let-values (((o g) (ssa-function-call f `((x . ,x0) (w . ,w)))))
+      (test-assert "a host array bound to a donated argument is not consumed, the output is still kept"
+                   (device-array? (cdr (assq 'z o))))))
+  (let ((e (error-of (lambda ()
+                       (ssa-function-call (make-f donate: '((y . x))) `((x . ,x0) (w . ,w0)))))))
+    (test "a donated output of another shape is refused" 'donation (and e (device-array-error-kind e)))
+    (test-assert "and the message gives both shapes"
+                 (and e (substring-index "output y (f64 (2 4)) is donated to argument x (f64 (2 3))" (message-of e)))))
+  (test-assert "a donated output that is not an output is refused"
+               (error-of (lambda () (ssa-function-call (make-f donate: '((q . x))) `((x . ,x0) (w . ,w0))))))
+  (test-assert "an output donated to two arguments is refused when the function is made"
+               (error-of (lambda () (make-f donate: '((z . x) (z . w)))))))
+
+(test-group "observed outputs"
+  (let* ((f (make-ssa-function
+             (lambda (args)
+               (let* ((x (cdr (assq 'x args)))
+                      (h (am:var-relu x)))
+                 `((y . ,(am:var+ x x)) (h . ,(am:var* h h)))))
+             name: 'g observe: '(h)))
+         (plain (let-values (((o g) (ssa-function-call f `((x . ,x0)) copy?: #t))) o))
+         (seen (let-values (((o g) (ssa-function-call f `((x . ,x0)) observe: '(h) copy?: #t))) o)))
+    (test "a call that does not observe gets the other outputs" '(y) (map car plain))
+    (test "a call that observes gets the observed output too" '(y h) (map car seen))
+    (test "the other outputs are the same" (da-list (cdr (assq 'y plain))) (da-list (cdr (assq 'y seen))))
+    (test "two specializations" 2 (length (ssa-function-specializations f)))
+    (test-assert "observing an output not declared is refused"
+                 (error-of (lambda () (ssa-function-call f `((x . ,x0)) observe: '(y)))))
+    (test-assert "an observed output cannot be the loss"
+                 (error-of (lambda () (make-ssa-function (lambda (a) a) observe: '(l) loss: 'l wrt: '(x)))))))
+
+(test-group "location errors"
+  (let* ((f (make-f))
+         (x (device-put x0 (host-device)))
+         (w (device-put w0 (host-device) label: "init")))
+    (device-array-consume! x 'other 7 'state)
+    (device-array-free! w)
+    (let ((e (error-of (lambda () (ssa-function-call f `((x . ,x) (w . ,w)))))))
+      (test-assert "every problem of a call is in one error" (and e (device-array-error? e)))
+      (test "one problem per argument" '(x w) (map problem-argument (device-array-error-problems e)))
+      (test "the error names the function" 'f (device-array-error-function e))
+      (test-assert "the message counts the arguments and names each"
+                   (let ((m (message-of e)))
+                     (and (substring-index "2 arguments cannot be used" m)
+                          (substring-index "x was consumed by other call 7" m)
+                          (substring-index "w was freed" m)
+                          (plain-message? m))))))
+  (let* ((f (make-f))
+         (x (device-put x0 (host-device)))
+         (w (device-put w0 mock-device label: "init")))
+    (let ((e (error-of (lambda () (ssa-function-call f `((x . ,x) (w . ,w)))))))
+      (test "arguments on two devices are refused" 'wrong-device (and e (device-array-error-kind e)))
+      (test-assert "the message lists each argument with its device"
+                   (let ((m (message-of e)))
+                     (and (substring-index "several devices" m) (substring-index "x is on host" m)
+                          (substring-index "w is on mock (put on the device with label \"init\")" m)))))
+    (let ((e (error-of (lambda () (ssa-function-call f `((x . ,(device-put x0 mock-device)) (w . ,w)))))))
+      (test "device arrays of a device no backend runs on are refused" 'no-backend
+            (and e (device-array-error-kind e)))
+      (test-assert "the message says why and what to do"
+                   (let ((m (message-of e)))
+                     (and (substring-index "no device backend registered for mock" m)
+                          (substring-index "device-get makes a host array" m)))))))
+
+(test-group "checking bindings"
+  (let* ((f (make-f donate: '((z . x))))
+         (x (device-put x0 (host-device)))
+         (w (device-put w0 (host-device)))
+         (calls (ssa-function-calls f))
+         (table (ssa-function-check-bindings f `((x . ,x) (w . ,w))))
+         (action (lambda (name) (cdr (assq 'action (find-entry name table))))))
+    (test "a donated device array would be consumed, the other bound" '(consumed bound)
+          (list (action 'x) (action 'w)))
+    (test "nothing ran" calls (ssa-function-calls f))
+    (test-assert "nothing was consumed" (device-array-live? x))
+    (let ((t2 (ssa-function-check-bindings f `((x . ,x) (w . ,(device-put w0 mock-device))))))
+      (test "arguments on two devices are rejected, with a reason" 'rejected
+            (cdr (assq 'action (find-entry 'w t2))))
+      (test-assert "each entry gives the device and the history"
+                   (let ((e (find-entry 'w t2)))
+                     (and (equal? "mock" (cdr (assq 'device e))) (string? (cdr (assq 'history e)))
+                          (string? (cdr (assq 'reason e)))))))))
+
+(test-group "loops"
+  ;; Each iteration adds 1 to x and to the counter t, and sets done once t
+  ;; reaches stop.
+  (let* ((one (da-arr '(1) '(1)))
+         (step (make-ssa-function
+                (lambda (args)
+                  (let* ((get (lambda (n) (cdr (assq n args))))
+                         (t1 (am:var+ (get 't) (am:make-var one #f))))
+                    `((x . ,(am:var+ (get 'x) (am:make-var (da-arr '(1 1 1) '(3)) #f)))
+                      (t . ,t1)
+                      (done . ,(am:make-var (morph>= (am:var-value t1) (am:var-value (get 'stop))) #f)))))
+                name: 'step donate: '((x . x) (t . t) (done . done))))
+         (start `((x . ,(da-arr '(0.5 1.5 2.5) '(3))) (t . ,(da-arr '(0) '(1)))
+                  (done . ,(da-arr '(0) '(1))) (stop . ,(da-arr '(5) '(1)))))
+         (count (lambda (o) (inexact->exact (car (value-list (cdr (assq 'loop-iterations o))))))))
+    (let-values (((o c) (ssa-function-loop step start until: 'done max-steps: 100 fetch: '(t))))
+      (test "the loop stops when until says so" 5 (count o))
+      (test "the state after the last iteration" '(5.5 6.5 7.5) (value-list (cdr (assq 'x o))))
+      (test-assert "a fetched output is an array future" (array-future? (cdr (assq 't o))))
+      (test "its value" '(5.0) (value-list (cdr (assq 't o))))
+      (test-assert "the outputs' history names the loop"
+                   (substring-index "output x of a loop of step after 5 iterations" (device-array-describe (cdr (assq 'x o)))))
+      (test-assert "and a completion" (ready? c))
+      (let-values (((o2 c2) (ssa-function-loop step `((x . ,(cdr (assq 'x o))) (t . ,(da-arr '(5) '(1)))
+                                                      (done . ,(cdr (assq 'done o))) (stop . ,(da-arr '(5) '(1))))
+                                               until: 'done max-steps: 100)))
+        (test "a loop that starts stopped runs one iteration" 1 (count o2))
+        (test "which leaves the state as it was (frozen)" '(5.5 6.5 7.5) (value-list (cdr (assq 'x o2))))
+        (test "the counter too" '(5.0) (value-list (cdr (assq 't o2))))))
+    (let-values (((o c) (ssa-function-loop step start steps: 3)))
+      (test "steps: runs that many iterations" '(3 (3.5 4.5 5.5)) (list (count o) (value-list (cdr (assq 'x o))))))
+    (let ((e (error-of (lambda () (ssa-function-loop step start until: 'done max-steps: 2)))))
+      (test "reaching max-steps is an error" 'loop-limit (and e (device-array-error-kind e)))
+      (test-assert "that names the function and the limit, and says how to stop instead"
+                   (let ((m (message-of e))) (and (substring-index "step: the loop did not stop within 2 iterations" m)
+                                                  (substring-index "on-limit: 'stop" m)))))
+    (let-values (((o c) (ssa-function-loop step start until: 'done max-steps: 2 on-limit: 'stop)))
+      (test "or with on-limit: 'stop the loop ends there" '(2 (2.5 3.5 4.5))
+            (list (count o) (value-list (cdr (assq 'x o))))))
+    (let ((e (error-of (lambda () (ssa-function-loop step start until: 'x2)))))
+      (test-assert "until: must be a donated output" (and e (eq? 'loop (device-array-error-kind e))
+                                                          (substring-index "must be donated" (message-of e)))))
+    (let ((e (error-of (lambda () (ssa-function-loop (make-f) `((x . ,x0) (w . ,w0)) steps: 2)))))
+      (test-assert "a function without donated outputs cannot loop"
+                   (and e (substring-index "needs donated outputs" (message-of e)))))
+    (test-assert "a loop needs until: or steps:"
+                 (error-of (lambda () (ssa-function-loop step start))))))
+
+;;;; ============================================================
+;;;; A backend that keeps values on its device
+;;;; ============================================================
+
+;; A stand-in residency backend on the stand-in device.  It runs the replay
+;; plan on the host, with the backings of the request's device arrays in
+;; place of their constants, and returns kept outputs as device arrays of
+;; the stand-in device and fetched ones as futures.  It records the last
+;; request.  With decline? true it declines every plan.
+(define last-request #f)
+
+(define (make-mock-backend #!key (decline? #f))
+  (make-device-backend
+   'mock
+   (lambda (prog plan pool) (and (not decline?) (list prog plan pool)))
+   (lambda (dp constants request)
+     (set! last-request request)
+     (let ((prog (car dp)) (plan (cadr dp)) (pool (caddr dp)))
+       (for-each (lambda (b) (hash-table-set! constants (car b) (device-array-backing (caddr b))))
+                 (call-request-bindings request))
+       (let* ((vals (execute-replay-plan plan pool constants))
+              (specs (ssa-program-output-specs prog))
+              (pos (lambda (k) (let ((sp (list-ref specs k))) (if (pair? sp) (car sp) sp)))))
+         (for-each (lambda (k)
+                     (let ((v (copy-concrete-array (vector-ref vals (pos (car k))))))
+                       (vector-set! vals (pos (car k))
+                                    (make-device-array mock-device v (vector->list (morph-shape v))
+                                                       (morph-dtype v) (cdr k)))))
+                   (call-request-keep request))
+         (for-each (lambda (k)
+                     (let ((v (copy-concrete-array (vector-ref vals (pos k)))))
+                       (vector-set! vals (pos k)
+                                    (make-array-future mock-device (lambda () #t) (lambda () v) "a fetch"))))
+                   (call-request-fetch request))
+         vals)))
+   device: mock-device residency?: #t))
+
+(test-group "a backend that keeps values on its device"
+  (let* ((f (make-f wrt: '(w) loss: 'loss donate: '((z . x))))
+         (host (let-values (((o g) (ssa-function-call (make-f wrt: '(w) loss: 'loss) `((x . ,x0) (w . ,w0)) copy?: #t)))
+                 (list (da-list (cdr (assq 'y o))) (da-list (cdr (assq 'z o))) (da-list (cdr (assq 'w g))))))
+         (backend (make-mock-backend)))
+    (parameterize ((current-device-backend backend))
+      (let* ((x (device-put x0 mock-device)) (w (device-put w0 mock-device))
+             (before mock-downloads))
+        (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w)) keep: '(y) fetch: '(loss)
+                                               keep-gradients: #t)))
+          (test "the first call traces on placeholders, without reading the device arrays" before mock-downloads)
+          (test-assert "the backend got a call request" (call-request? last-request))
+          (test "naming the function and the call" (list 'f (ssa-function-calls f))
+                (list (call-request-function last-request) (call-request-call last-request)))
+          (test "with each bound device array and its argument" '(w x)
+                (sort-names (map cadr (call-request-bindings last-request))))
+          (test-assert "the donation" (= 1 (length (call-request-donations last-request))))
+          (test-assert "and that the call waits" (call-request-wait? last-request))
+          (test-assert "kept outputs are device arrays of the backend's device"
+                       (and (eq? mock-device (device-array-device (cdr (assq 'y o))))
+                            (eq? mock-device (device-array-device (cdr (assq 'z o))))
+                            (eq? mock-device (device-array-device (cdr (assq 'w g))))))
+          (test-assert "a fetched output is a future" (array-future? (cdr (assq 'loss o))))
+          (test "the values are the host's" host
+                (list (value-list (cdr (assq 'y o))) (value-list (cdr (assq 'z o))) (value-list (cdr (assq 'w g)))))
+          (test-assert "the donated argument is consumed" (device-array-consumed? x))
+          (let-values (((o2 g2) (ssa-function-call f `((x . ,(cdr (assq 'z o))) (w . ,w)))))
+            (test "a later call replays on the device, threading the donated output"
+                  (map (lambda (v) (+ v 2.0)) (da-list x0)) (value-list (cdr (assq 'z o2))))))))
+    (parameterize ((current-device-backend (make-mock-backend decline?: #t)))
+      (let ((e (error-of (lambda ()
+                           (ssa-function-call (make-f) `((x . ,(device-put x0 mock-device))
+                                                         (w . ,(device-put w0 mock-device))))))))
+        (test "a backend that declines the plan is reported" 'no-backend (and e (device-array-error-kind e)))
+        (test-assert "with a message that says so" (and e (substring-index "did not take this function's plan" (message-of e))))))
+    (parameterize ((current-device-backend
+                    (make-device-backend 'plain (lambda (prog plan pool) (list plan pool))
+                                         (lambda (dp constants) (execute-replay-plan (car dp) (cadr dp) constants)))))
+      (let ((g (make-f)))
+        (ssa-function-call g `((x . ,x0) (w . ,w0)))
+        (let-values (((o gr) (ssa-function-call g `((x . ,x0) (w . ,w0)) copy?: #t)))
+          (test "a backend without residency keeps its two-argument execute" (cadr host)
+                (da-list (cdr (assq 'z o)))))))))
+
+(test-end "device arrays")

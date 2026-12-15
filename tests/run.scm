@@ -34,6 +34,8 @@
 (include-relative "test-attention.scm")
 (include-relative "test-ssa.scm")
 (include-relative "test-ssa-function.scm")
+(include-relative "test-device-array.scm")
+(include-relative "test-where.scm")
 (include-relative "test-activation-exec.scm")
 
 (exit (min 255 (test-failure-count)))
