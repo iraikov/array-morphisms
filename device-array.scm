@@ -205,7 +205,9 @@
   ;; origin      where it came from: (put label), (zeros label),
   ;;             (copy text label), (output function name call),
   ;;             (gradient function argument call) or
-  ;;             (loop-output function name iterations)
+  ;;             (loop-output function name iterations), iterations
+  ;;             being #f when the loop ran on a device that had not
+  ;;             finished it
   ;; state       live, freed, (consumed function call argument) or
   ;;             (failed function call message)
   ;; completion  the completion of the call that writes it, or #f
@@ -272,8 +274,10 @@
         ((output) (sprintf "output ~a of ~a call ~a" (caddr origin) (cadr origin) (cadddr origin)))
         ((gradient) (sprintf "the gradient for argument ~a of ~a call ~a"
                              (caddr origin) (cadr origin) (cadddr origin)))
-        ((loop-output) (sprintf "output ~a of a loop of ~a after ~a iterations"
-                                (caddr origin) (cadr origin) (cadddr origin)))
+        ((loop-output) (if (cadddr origin)
+                           (sprintf "output ~a of a loop of ~a after ~a iterations"
+                                    (caddr origin) (cadr origin) (cadddr origin))
+                           (sprintf "output ~a of a loop of ~a" (caddr origin) (cadr origin))))
         (else (sprintf "~a" origin)))))
 
   (define (state-text state)

@@ -77,6 +77,10 @@
 ;;; iterations.  With until:, the loop runs a variant of the function in
 ;;; which every donated output keeps its argument's value once the stop
 ;;; condition holds, so that an iteration after the stop changes nothing.
+;;; On a device whose backend runs loops, the iterations after the first
+;;; run there, in one call that carries a device loop (see
+;;; make-device-loop), with a variant that keeps every output, donated or
+;;; not, as the last counted iteration left it.
 ;;;
 ;;; Location errors.  A call checks every binding before it runs.  A
 ;;; device array that was consumed, freed or written by a failed call,
@@ -105,6 +109,7 @@
    ssa-function-call
    ssa-function-call/async
    ssa-function-loop
+   ssa-function-loop-function
    ssa-function-check-bindings
    ssa-function-calls
    ssa-function-specializations
@@ -129,7 +134,8 @@
           (only array-morphisms-segop current-device-backend device-backend-device
                 device-backend-residency? make-call-request call-request-completion
                 call-request-function call-request-call call-request-bindings
-                call-request-donations current-call-request)
+                call-request-donations current-call-request
+                make-device-loop device-loop-form device-loop-iterations)
           (only (chicken condition) handle-exceptions condition? condition-predicate condition-property-accessor abort)
           array-morphisms-device-array)
 
@@ -620,7 +626,12 @@
   ;; array (KEEP, donated outputs, and every output when ASYNC? and not in
   ;; FETCH) or an array future (FETCH); each gradient a host array, or a
   ;; device array with KEEP-GRADIENTS or ASYNC?.
-  (define (run-call who f bindings cotangents copy? into keep keep-gradients fetch observe async?)
+  (define (run-call who f bindings cotangents copy? into keep keep-gradients fetch observe async?
+                    #!optional (loop-ask #f))
+    ;; LOOP-ASK, for a call that hands a loop to the device, is a vector
+    ;; #(until limit on-limit estimate #f start): output names for until
+    ;; and estimate (or #f), and the other fields of make-device-loop.  The
+    ;; call stores the device loop it hands to the backend in slot 4.
     (let ((dev (check-call f bindings)))
       (check-names who "observed output" observe (ssa-function-observe f))
       (let* ((key (binding-key bindings))
@@ -692,7 +703,15 @@
                                           (pos (cdr (assq (car p) (spec-outputs spec)))))
                                       (and cid (device-array? (cdr (assq (cdr p) bindings))) (cons pos cid))))
                                   (ssa-function-donate f))
-                      (not async?) #f #f)))
+                      (not async?)
+                      (and loop-ask
+                           (let* ((index (lambda (name) (and name (cdr (assq name (spec-outputs spec))))))
+                                  (dl (make-device-loop (index (vector-ref loop-ask 0)) (vector-ref loop-ask 1)
+                                                        (vector-ref loop-ask 2) (index (vector-ref loop-ask 3))
+                                                        (vector-ref loop-ask 5))))
+                             (vector-set! loop-ask 4 dl)
+                             dl))
+                      #f)))
                (device-args? (any (lambda (b) (and (device-array? (cdr b))
                                                    (not (host-device? (device-array-device (cdr b))))))
                                   bindings))
@@ -864,6 +883,62 @@
           (ssa-function-loop-fns-set! f (cons (cons until-arg g) (ssa-function-loop-fns f)))
           g)))
 
+  (define (held-name o)
+    ;; The hidden argument that holds output O in a held loop variant.
+    (string->symbol (string-append (symbol->string o) "/held")))
+
+  (define (held-function f until-arg extras)
+    ;; The variant of F that a loop runs on a device after its first
+    ;; iteration: as the frozen variant, and in addition each output in
+    ;; EXTRAS, which F does not donate, is where(until, held, output), with
+    ;; held a hidden argument to which the output is donated.  Once the stop
+    ;; condition holds, every output of an iteration equals the last
+    ;; counted iteration's.
+    (let ((key (list 'held until-arg extras)))
+      (or (let ((e (assoc key (ssa-function-loop-fns f)))) (and e (cdr e)))
+          (let* ((build (ssa-function-build f))
+                 (donate (ssa-function-donate f))
+                 (g (make-ssa-function
+                     (lambda (args)
+                       (let ((outs (build args))
+                             (stop (var-value (cdr (assq until-arg args)))))
+                         (map (lambda (o)
+                                (let* ((p (assq (car o) donate))
+                                       (prev (if p
+                                                 (cdr (assq (cdr p) args))
+                                                 (let ((h (assq (held-name (car o)) args))) (and h (cdr h))))))
+                                  (if prev
+                                      (cons (car o) (var-where stop prev (as-variable (cdr o))))
+                                      o)))
+                              outs)))
+                     name: (ssa-function-name f)
+                     donate: (append donate (map (lambda (o) (cons o (held-name o))) extras))
+                     max-specializations: (ssa-function-max-specializations f))))
+            (ssa-function-loop-fns-set! f (cons (cons key g) (ssa-function-loop-fns f)))
+            g))))
+
+  (define (ssa-function-loop-function f until #!optional (device? #f))
+    "The function that ssa-function-loop runs for F: with UNTIL, the name of
+     an output donated to an argument, the variant of F that keeps the
+     state once UNTIL's argument is not zero; with UNTIL #f, F itself.
+     With DEVICE? true and UNTIL, the variant that a loop on a device runs
+     after its first iteration, which also keeps the outputs F does not
+     donate (the one made last, or #f before any such loop).  Its
+     specializations (see ssa-function-specialization) hold the plans the
+     loop's calls run."
+    (if until
+        (let ((p (assq until (ssa-function-donate f))))
+          (unless p
+            (device-array-error 'ssa-function-loop-function (ssa-function-name f) 'loop '()
+                                (sprintf "~a: the until: output ~a is not donated to an argument"
+                                         (ssa-function-name f) until)))
+          (if device?
+              (let ((e (find (lambda (e) (and (pair? (car e)) (eq? (caar e) 'held) (eq? (cadar e) (cdr p))))
+                             (ssa-function-loop-fns f))))
+                (and e (cdr e)))
+              (frozen-function f (cdr p))))
+        f))
+
   (define (stop-flag? arr)
     ;; True when the first element of the host array ARR is not zero.
     (cases array-morphism arr
@@ -872,7 +947,7 @@
       (else #f)))
 
   (define (ssa-function-loop f bindings #!key (until #f) (steps #f) (max-steps #f) (on-limit 'error)
-                             (keep '()) (fetch '()))
+                             (keep '()) (fetch '()) (estimate #f))
     "Calls F again and again, starting from BINDINGS, and returns two
      values: the outputs of the last iteration and a completion.  After
      each iteration, every donated output (see make-ssa-function) becomes
@@ -888,10 +963,21 @@
      the loop normally.  With STEPS and no UNTIL, the loop runs exactly
      STEPS iterations.
 
+     On a device whose backend runs loops, the whole loop after its first
+     iteration runs there without waiting, and its errors, loop-limit
+     included, are signalled when its completion is waited on.  Such a loop
+     may run iterations after the stop; the variant it runs keeps every
+     output, donated or not, as the last counted iteration left it, so the
+     outputs equal those of a loop on the host.  ESTIMATE names a
+     one-element output that estimates how many iterations are still to
+     run; such a backend uses it to choose how many iterations to queue at
+     a time.
+
      The donated outputs and the outputs in KEEP are device arrays; those
      in FETCH array futures; the others host arrays.  The outputs also hold
      loop-iterations, a device array of one s64 element: the number of
-     iterations run."
+     iterations run.  The first iteration always counts, and each later
+     one counts when it starts with UNTIL's argument zero."
     (let* ((fname (ssa-function-name f))
            (donate (ssa-function-donate f))
            (fail (lambda (message)
@@ -905,44 +991,126 @@
                        until until until)))
       (when (and steps (not (and (exact-integer? steps) (>= steps 0))))
         (fail (sprintf "steps: must be a non-negative integer, not ~s" steps)))
+      (when (and max-steps (not (and (exact-integer? max-steps) (>= max-steps 0))))
+        (fail (sprintf "max-steps: must be a non-negative integer, not ~s" max-steps)))
       (unless (memq on-limit '(error stop))
         (fail (sprintf "on-limit: must be error or stop, not ~s" on-limit)))
+      (when (and estimate (not (symbol? estimate)))
+        (fail (sprintf "estimate: must name an output, not ~s" estimate)))
       (let* ((g (if until (frozen-function f (cdr (assq until donate))) f))
              (limit (or (and until max-steps) steps))
-             (kept (append (map car donate) keep fetch)))
-        (let loop ((bindings bindings) (i 0) (last #f))
+             (limit-error
+              (lambda ()
+                (device-array-error
+                 'ssa-function-loop fname 'loop-limit '()
+                 (sprintf "~a: the loop did not stop within ~a iterations: its until: output ~a stayed 0. Pass on-limit: 'stop to end such a loop without an error."
+                          fname limit until))))
+             ;; The bindings of the next iteration of FN, after one whose
+             ;; outputs are OUTPUTS.
+             (next-bindings
+              (lambda (fn bindings outputs)
+                (let ((d (ssa-function-donate fn)))
+                  (map (lambda (b)
+                         (let ((p (find (lambda (p) (eq? (cdr p) (car b))) d)))
+                           (if p (cons (car b) (cdr (assq (car p) outputs))) b)))
+                       bindings))))
+             (stopped? (lambda (outputs) (and until (stop-flag? (device-get (cdr (assq until outputs))))))))
+        ;; One call of FN per iteration, from iteration I + 1, after an
+        ;; iteration whose outputs are LAST (or none, when I is 0).
+        (define (per-call fn bindings i last)
           (cond
            ((and limit (= i limit) (or (not until) (eq? on-limit 'stop) (= i 0)))
-            (finish-loop f last bindings i fetch))
-           ((and limit (= i limit))
-            (device-array-error
-             'ssa-function-loop fname 'loop-limit '()
-             (sprintf "~a: the loop did not stop within ~a iterations: its until: output ~a stayed 0. Pass on-limit: 'stop to end such a loop without an error."
-                      fname limit until)))
+            (finish-loop f last bindings i keep fetch))
+           ((and limit (= i limit)) (limit-error))
            (else
             (let-values (((outputs gradients completion)
-                          (run-call 'ssa-function-loop g bindings '() #f '() kept #f '() '() #f)))
-              (let ((next (map (lambda (b)
-                                 (let ((p (find (lambda (p) (eq? (cdr p) (car b))) donate)))
-                                   (if p (cons (car b) (cdr (assq (car p) outputs))) b)))
-                               bindings)))
-                (if (and until (stop-flag? (device-get (cdr (assq until outputs)))))
-                    (finish-loop f outputs next (+ i 1) fetch)
-                    (loop next (+ i 1) outputs))))))))))
+                          (run-call 'ssa-function-loop fn bindings '() #f '()
+                                    (append (map car (ssa-function-donate fn)) keep fetch) #f '() '() #f)))
+              (after fn outputs bindings (+ i 1))))))
+        ;; Goes on after iteration I of FN, whose outputs are OUTPUTS.
+        (define (after fn outputs bindings i)
+          (let ((next (next-bindings fn bindings outputs)))
+            (if (stopped? outputs)
+                (finish-loop f outputs next i keep fetch)
+                (per-call fn next i outputs))))
+        ;; Hands FN's loop to the backend, after START iterations: the
+        ;; backend runs it to its end, or runs one iteration and the loop
+        ;; goes on one call each.
+        (define (on-device fn bindings start)
+          (let ((ask (vector until limit on-limit estimate #f start)))
+            (let-values (((outputs gradients completion)
+                          (run-call 'ssa-function-loop fn bindings '() #f '()
+                                    (append (map car (ssa-function-donate fn)) keep) #f fetch '() #t ask)))
+              (let ((dl (vector-ref ask 4)))
+                (if (and dl (device-loop-form dl))
+                    (finish-device-loop f outputs dl completion keep fetch)
+                    (after fn outputs bindings (+ start 1)))))))
+        (let-values (((dev problems) (call-device f bindings)))
+          (if (or (host-device? dev) (pair? problems) (and limit (= limit 0)))
+              (per-call g bindings 0 #f)
+              ;; The loop's state lives on the device: a donated argument
+              ;; bound to a host array is put there first.
+              (let ((bindings (map (lambda (b)
+                                     (if (and (find (lambda (p) (eq? (cdr p) (car b))) donate)
+                                              (not (device-array? (cdr b))))
+                                         (cons (car b) (device-put (cdr b) dev))
+                                         b))
+                                   bindings)))
+                (if (not until)
+                    (on-device g bindings 0)
+                    ;; The first iteration runs as a call of its own, whose
+                    ;; outputs seed the hidden arguments of the variant
+                    ;; that runs the rest of the loop on the device.
+                    (let-values (((outputs gradients completion)
+                                  (run-call 'ssa-function-loop g bindings '() #f '() '() #f '() '() #t)))
+                      (let ((next (next-bindings g bindings outputs)))
+                        (if (or (stopped? outputs) (and limit (= limit 1)))
+                            (finish-loop f outputs next 1 keep fetch)
+                            (let* ((extras (filter (lambda (n) (not (assq n donate))) (map car outputs)))
+                                   (h (held-function f (cdr (assq until donate)) extras)))
+                              (on-device h
+                                         (append next
+                                                 (map (lambda (o) (cons (held-name o) (cdr (assq o outputs))))
+                                                      extras))
+                                         1))))))))))))
 
-  (define (finish-loop f outputs bindings iterations fetch)
-    ;; The outputs of a loop that ran ITERATIONS iterations, and its
-    ;; completion.
+  (define (finish-device-loop f outputs dl completion keep fetch)
+    ;; The outputs of a loop that the backend ran to its end, and its
+    ;; completion: donated and kept outputs as device arrays, fetched ones
+    ;; as futures, the others copied to the host.
     (let* ((fname (ssa-function-name f))
+           (donated (map car (ssa-function-donate f)))
+           (outs (map (lambda (o)
+                        (let ((v (cdr o)) (name (car o)))
+                          (when (device-array? v)
+                            (device-array-origin-set! v (list 'loop-output fname name #f)))
+                          (cons name
+                                (cond ((not (device-array? v)) v)
+                                      ((memq name fetch) (device-get-async v))
+                                      ((or (memq name donated) (memq name keep)) v)
+                                      (else (device-get v))))))
+                      outputs)))
+      (values (append outs (list (cons 'loop-iterations (device-loop-iterations dl))))
+              completion)))
+
+  (define (finish-loop f outputs bindings iterations keep fetch)
+    ;; The outputs of a loop that ran ITERATIONS iterations, and its
+    ;; completion: donated and kept outputs as device arrays, fetched ones
+    ;; as futures, the others as host arrays.
+    (let* ((fname (ssa-function-name f))
+           (donated (map car (ssa-function-donate f)))
            (dev (let ((d (find device-array? (map cdr (or outputs bindings)))))
                   (if d (device-array-device d) (host-device))))
            (count (device-put (make-morphism (s64vector iterations) '(1) 's64) dev))
            (outs (map (lambda (o)
-                        (let ((v (cdr o)))
+                        (let ((v (cdr o)) (name (car o)))
                           (when (device-array? v)
-                            (device-array-origin-set! v (list 'loop-output fname (car o) iterations)))
-                          (cons (car o)
-                                (if (and (memq (car o) fetch) (device-array? v)) (device-get-async v) v))))
+                            (device-array-origin-set! v (list 'loop-output fname name iterations)))
+                          (cons name
+                                (cond ((not (device-array? v)) v)
+                                      ((memq name fetch) (device-get-async v))
+                                      ((or (memq name donated) (memq name keep)) v)
+                                      (else (device-get v))))))
                       (or outputs '()))))
       (values (append outs (list (cons 'loop-iterations count)))
               (completed-completion (sprintf "a loop of ~a, ~a iterations, on ~a" fname iterations (device-label dev))

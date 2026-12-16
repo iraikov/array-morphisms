@@ -209,6 +209,19 @@
    call-request-loop
    call-request-completion
    call-request-completion-set!
+   make-device-loop
+   device-loop?
+   device-loop-until
+   device-loop-limit
+   device-loop-on-limit
+   device-loop-estimate
+   device-loop-start
+   device-loop-form
+   device-loop-form-set!
+   device-loop-reason
+   device-loop-reason-set!
+   device-loop-iterations
+   device-loop-iterations-set!
    current-call-request
    current-device-backend
    register-device-backend!
@@ -2200,7 +2213,9 @@
 ;;               its work was queued, the caller marks each donated device
 ;;               array still live as failed
 ;;   wait?       true when the call waits for its work before returning
-;;   loop        #f, or the description of a device loop
+;;   loop        #f, or a device loop (see make-device-loop): the call is
+;;               the first iteration of a loop, which the backend may run
+;;               to its end on the device
 ;;   completion  set by the backend: the completion of the call, or #f when
 ;;               the call has finished.  The device arrays the backend
 ;;               returns for the call carry this completion, so that waiting
@@ -2218,6 +2233,47 @@
   (wait? call-request-wait?)
   (loop call-request-loop)
   (completion call-request-completion call-request-completion-set!))
+
+;; A loop that ssa-function-loop asks a backend to run on its device.  The
+;; call request that carries it binds the arguments of the first
+;; iteration; each donation (k . cid) of the request also says that output
+;; k becomes the argument bound to cid in the next iteration.
+;;   until       the index of the output that stops the loop when its first
+;;               element is not zero, or #f for a loop of limit iterations
+;;   limit       the number of iterations (without until), the most
+;;               iterations (with until), or #f for no bound
+;;   on-limit    error or stop: what reaching limit does with until
+;;   estimate    the index of a one-element output that estimates the
+;;               iterations still to run, or #f; a hint for the backend
+;;   start       the iterations of the loop already run before this call;
+;;               the call's first iteration is iteration start + 1, and
+;;               limit counts from the loop's first iteration
+;; The backend sets the rest:
+;;   form        while-graph, batched or calls: how it ran the loop; #f
+;;               when it ran only the first iteration, and the caller
+;;               runs the others one call each
+;;   reason      #f, or a symbol: why the loop did not run as a while
+;;               graph, or did not run on the device
+;;   iterations  a device array of one s64 element that holds the number
+;;               of iterations run, carrying the loop's completion
+(define-record-type device-loop
+  (%make-device-loop until limit on-limit estimate start form reason iterations)
+  device-loop?
+  (until device-loop-until)
+  (limit device-loop-limit)
+  (on-limit device-loop-on-limit)
+  (estimate device-loop-estimate)
+  (start device-loop-start)
+  (form device-loop-form device-loop-form-set!)
+  (reason device-loop-reason device-loop-reason-set!)
+  (iterations device-loop-iterations device-loop-iterations-set!))
+
+(define (make-device-loop until limit on-limit estimate #!optional (start 0))
+  "A device loop with the until output index until (or #f), the bound
+   limit (or #f), on-limit (error or stop), the estimate output index
+   estimate (or #f) and start, the iterations run before; see the record
+   definition."
+  (%make-device-loop until limit on-limit estimate start #f #f #f))
 
 ;; The call request of the replay that runs now, read by the replay of a
 ;; program whose device plan belongs to a backend that takes device

@@ -20,7 +20,9 @@
         array-morphisms-function
         (only array-morphisms-segop make-device-backend current-device-backend call-request?
               call-request-function call-request-call call-request-bindings call-request-keep
-              call-request-fetch call-request-donations call-request-wait?)
+              call-request-fetch call-request-donations call-request-wait? call-request-loop
+              device-loop-until device-loop-limit device-loop-estimate device-loop-start device-loop-form-set!
+              device-loop-iterations-set!)
         array-morphisms-device-array)
 
 ;;;; ============================================================
@@ -333,7 +335,12 @@
 ;; started) or location (before anything is queued).
 (define mock-fail #f)
 
-(define (make-mock-backend #!key (decline? #f))
+;; With loops? true it runs a loop request to its end on the host replay:
+;; it threads each donated output into its argument, stops when the until
+;; output is not zero or at the limit, and records the loop in last-loop.
+(define last-loop #f)
+
+(define (make-mock-backend #!key (decline? #f) (loops? #f))
   (make-device-backend
    'mock
    (lambda (prog plan pool) (and (not decline?) (list prog plan pool)))
@@ -347,9 +354,31 @@
      (let ((prog (car dp)) (plan (cadr dp)) (pool (caddr dp)))
        (for-each (lambda (b) (hash-table-set! constants (car b) (device-array-storage (caddr b))))
                  (call-request-bindings request))
-       (let* ((vals (execute-replay-plan plan pool constants))
-              (specs (ssa-program-output-specs prog))
-              (pos (lambda (k) (let ((sp (list-ref specs k))) (if (pair? sp) (car sp) sp)))))
+       (let* ((specs (ssa-program-output-specs prog))
+              (pos (lambda (k) (let ((sp (list-ref specs k))) (if (pair? sp) (car sp) sp))))
+              (dl (and loops? (call-request-loop request)))
+              (vals
+               (if (not dl)
+                   (execute-replay-plan plan pool constants)
+                   (let loop ((i (+ 1 (device-loop-start dl))))
+                     (let* ((vals (execute-replay-plan plan pool constants))
+                            (u (device-loop-until dl))
+                            (stop? (and u (not (zero? (car (da-list (vector-ref vals (pos u))))))))
+                            (limit (device-loop-limit dl)))
+                       (if (or stop? (and limit (= i limit)))
+                           (begin
+                             (set! last-loop dl)
+                             (device-loop-form-set! dl 'batched)
+                             (device-loop-iterations-set!
+                              dl (make-device-array mock-device (make-morphism (s64vector i) '(1) 's64)
+                                                    '(1) 's64 '(loop-iterations)))
+                             vals)
+                           (begin
+                             (for-each (lambda (d)
+                                         (hash-table-set! constants (cdr d)
+                                                          (copy-concrete-array (vector-ref vals (pos (car d))))))
+                                       (call-request-donations request))
+                             (loop (+ i 1)))))))))
          (for-each (lambda (k)
                      (let ((v (copy-concrete-array (vector-ref vals (pos (car k))))))
                        (vector-set! vals (pos (car k))
@@ -438,5 +467,53 @@
         (let-values (((o gr) (ssa-function-call g `((x . ,x0) (w . ,w0)) copy?: #t)))
           (test "a backend without residency keeps its two-argument execute" (cadr host)
                 (da-list (cdr (assq 'z o)))))))))
+
+(test-group "loops on a backend's device"
+  (let* ((one (da-arr '(1) '(1)))
+         (make-step
+          (lambda ()
+            (make-ssa-function
+             (lambda (args)
+               (let* ((get (lambda (n) (cdr (assq n args))))
+                      (t1 (am:var+ (get 't) (am:make-var one #f))))
+                 `((x . ,(am:var+ (get 'x) (am:make-var (da-arr '(1 1 1) '(3)) #f)))
+                   (t . ,t1)
+                   (done . ,(am:make-var (morph>= (am:var-value t1) (am:var-value (get 'stop))) #f))
+                   (est . ,(am:var- (get 'stop) t1)))))
+             name: 'step donate: '((x . x) (t . t) (done . done)))))
+         (start (lambda (dev)
+                  (map (lambda (b) (cons (car b) (device-put (cdr b) dev)))
+                       `((x . ,(da-arr '(0.5 1.5 2.5) '(3))) (t . ,(da-arr '(0) '(1)))
+                         (done . ,(da-arr '(0) '(1))) (stop . ,(da-arr '(5) '(1)))))))
+         (count (lambda (o) (inexact->exact (car (value-list (cdr (assq 'loop-iterations o)))))))
+         (host (let-values (((o c) (ssa-function-loop (make-step) (start (host-device)) until: 'done max-steps: 100)))
+                 (list (count o) (value-list (cdr (assq 'x o))) (value-list (cdr (assq 'est o)))))))
+    (parameterize ((current-device-backend (make-mock-backend loops?: #t)))
+      (set! last-loop #f)
+      (let-values (((o c) (ssa-function-loop (make-step) (start mock-device) until: 'done max-steps: 100
+                                             estimate: 'est fetch: '(t))))
+        (test-assert "the backend got the loop" last-loop)
+        (test "with the limit" 100 (device-loop-limit last-loop))
+        (test "after the first iteration, which ran as a call of its own" 1 (device-loop-start last-loop))
+        (test-assert "and the until and estimate outputs as output indices"
+                     (and (integer? (device-loop-until last-loop))
+                          (integer? (device-loop-estimate last-loop))))
+        (test "a loop the backend runs gives the host's results" host
+              (list (count o) (value-list (cdr (assq 'x o))) (value-list (cdr (assq 'est o)))))
+        (test-assert "its donated outputs stay on the device" (device-array? (cdr (assq 'x o))))
+        (test-assert "the others come to the host" (not (device-array? (cdr (assq 'est o)))))
+        (test-assert "a fetched output is a future" (array-future? (cdr (assq 't o))))
+        (test-assert "the history names the loop"
+                     (substring-index "output x of a loop of step" (device-array-describe (cdr (assq 'x o)))))))
+    (parameterize ((current-device-backend (make-mock-backend)))
+      (let-values (((o c) (ssa-function-loop (make-step) (start mock-device) until: 'done max-steps: 100)))
+        (test "a backend that ignores the loop runs its first iteration, and the loop goes on one call each" host
+              (list (count o) (value-list (cdr (assq 'x o))) (value-list (cdr (assq 'est o))))))
+      (let ((e (error-of (lambda () (ssa-function-loop (make-step) (start mock-device) until: 'done max-steps: 2)))))
+        (test "max-steps still signals there" 'loop-limit (and e (device-array-error-kind e))))
+      (let-values (((o c) (ssa-function-loop (make-step) (start mock-device) steps: 3)))
+        (test "as does steps:" '(3 (3.5 4.5 5.5)) (list (count o) (value-list (cdr (assq 'x o)))))))
+    (let ((e (error-of (lambda () (ssa-function-loop (make-step) (start (host-device)) until: 'done estimate: "est")))))
+      (test-assert "estimate: must name an output" (and e (substring-index "estimate: must name an output" (message-of e)))))))
 
 (test-end "device arrays")
