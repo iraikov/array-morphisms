@@ -2192,7 +2192,13 @@
 ;;   fetch       a list of indices k of outputs to return as array futures
 ;;   donations   a list of (k . cid): output k may be written into the
 ;;               buffer of the device array bound to cid, which the call
-;;               consumes
+;;               consumes.  A backend that takes the storage of such a
+;;               device array consumes it (device-array-consume!) and
+;;               then owns the storage; a donated device array still live
+;;               after the call is consumed by the caller, which drops its
+;;               storage without releasing it.  When the call fails after
+;;               its work was queued, the caller marks each donated device
+;;               array still live as failed
 ;;   wait?       true when the call waits for its work before returning
 ;;   loop        #f, or the description of a device loop
 ;;   completion  set by the backend: the completion of the call, or #f when

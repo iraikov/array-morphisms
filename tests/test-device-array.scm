@@ -329,12 +329,21 @@
 ;; request.  With decline? true it declines every plan.
 (define last-request #f)
 
+;; How the mock backend's next calls fail: #f, runtime (after the call
+;; started) or location (before anything is queued).
+(define mock-fail #f)
+
 (define (make-mock-backend #!key (decline? #f))
   (make-device-backend
    'mock
    (lambda (prog plan pool) (and (not decline?) (list prog plan pool)))
    (lambda (dp constants request)
      (set! last-request request)
+     (case mock-fail
+       ((runtime) (error 'mock "the device stopped"))
+       ((location) (device-array-error 'mock (call-request-function request) 'wrong-device '()
+                                       "a check made before anything is queued"))
+       (else #f))
      (let ((prog (car dp)) (plan (cadr dp)) (pool (caddr dp)))
        (for-each (lambda (b) (hash-table-set! constants (car b) (device-array-storage (caddr b))))
                  (call-request-bindings request))
@@ -384,6 +393,22 @@
           (let-values (((o2 g2) (ssa-function-call f `((x . ,(cdr (assq 'z o))) (w . ,w)))))
             (test "a later call replays on the device, threading the donated output"
                   (map (lambda (v) (+ v 2.0)) (da-list x0)) (value-list (cdr (assq 'z o2))))))))
+    (parameterize ((current-device-backend backend))
+      (let* ((x (device-put x0 mock-device)) (w (device-put w0 mock-device))
+             (z (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w))))) (cdr (assq 'z o)))))
+        (set! mock-fail 'location)
+        (error-of (lambda () (ssa-function-call f `((x . ,z) (w . ,w)))))
+        (test-assert "a location error leaves a donated argument live" (device-array-live? z))
+        (set! mock-fail 'runtime)
+        (let ((e (error-of (lambda () (ssa-function-call f `((x . ,z) (w . ,w)))))))
+          (set! mock-fail #f)
+          (test-assert "a call that fails after it started signals its error" (and e (not (device-array-error? e))))
+          (test-assert "and leaves the donated argument failed, not consumed" (device-array-failed? z))
+          (test-assert "the other argument stays live" (device-array-live? w))
+          (let ((e2 (error-of (lambda () (ssa-function-call f `((x . ,z) (w . ,w)))))))
+            (test-assert "using the failed argument again names the failed call and its error"
+                         (and e2 (device-array-error? e2)
+                              (substring-index "the device stopped" (message-of e2))))))))
     (parameterize ((current-device-backend (make-mock-backend decline?: #t)))
       (let ((e (error-of (lambda ()
                            (ssa-function-call (make-f) `((x . ,(device-put x0 mock-device))

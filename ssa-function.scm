@@ -128,7 +128,9 @@
           array-morphisms-ssa
           (only array-morphisms-segop current-device-backend device-backend-device
                 device-backend-residency? make-call-request call-request-completion
-                current-call-request)
+                call-request-function call-request-call call-request-bindings
+                call-request-donations current-call-request)
+          (only (chicken condition) handle-exceptions condition? condition-predicate condition-property-accessor abort)
           array-morphisms-device-array)
 
   ;;; ================================================================
@@ -753,6 +755,22 @@
                     (ssa-function-donate f))
           (values outputs gradients completion)))))
 
+  ;; After a call that failed with exn once its work may have been queued,
+  ;; the device arrays donated to it that are still live may be partly
+  ;; overwritten: they are marked failed.  A location error is raised
+  ;; before anything is queued and leaves them as they are.
+  (define (fail-donated! request exn)
+    (unless (device-array-error? exn)
+      (let ((message (if (and (condition? exn) ((condition-predicate 'exn) exn))
+                         ((condition-property-accessor 'exn 'message) exn)
+                         "an error")))
+        (for-each (lambda (d)
+                    (let ((b (find (lambda (b) (eq? (car b) (cdr d))) (call-request-bindings request))))
+                      (when (and b (device-array-live? (caddr b)))
+                        (device-array-fail! (caddr b) (call-request-function request)
+                                            (call-request-call request) message))))
+                  (call-request-donations request)))))
+
   (define (run-program! who f spec ctx program request device-args?)
     ;; Runs PROGRAM in CTX and returns the vector of its outputs.  With a
     ;; call request, the call runs on the request's device.  When device
@@ -764,8 +782,10 @@
                          (t0 (now-ms))
                          (results (list->vector
                                    (if (and request (eq? mode 'replay))
-                                       (parameterize ((current-call-request request))
-                                         (ssa-realize/ctx ctx program))
+                                       (handle-exceptions exn
+                                         (begin (fail-donated! request exn) (abort exn))
+                                         (parameterize ((current-call-request request))
+                                           (ssa-realize/ctx ctx program)))
                                        (ssa-realize/ctx ctx program))))
                          (dt (- (now-ms) t0)))
                     (unless (eq? mode 'replay) (finalize-context! ctx))
