@@ -345,16 +345,18 @@
 
   (define (device-copy da #!key (label #f))
     "A new device array on the device of da with the same contents, which
-     does not change when da does."
+     does not change when da does.  The copy is made on the device after
+     the work queued so far, and does not wait for it: the new array has
+     the completion of the call that writes da."
     (device-array-check-live 'device-copy da)
-    (block-until-ready! da)
     (let ((dev (device-array-device da)))
       (make-device-array dev (device-storage-copy dev (%device-array-storage da)
                                                   (device-array-shape da) (device-array-dtype da))
                          (device-array-shape da) (device-array-dtype da)
                          (list 'copy (sprintf "an ~a ~a array (~a)" (dtype-text da) (shape-text (device-array-shape da))
                                               (device-array-history-text da))
-                               label))))
+                               label)
+                         (device-array-completion da))))
 
   (define (device-get da #!key (into #f))
     "Waits for the call that writes the device array da and returns its
@@ -367,10 +369,18 @@
 
   (define (device-get-async da)
     "An array future of the contents of the device array da as they are
-     now: a later call that overwrites da does not change it."
+     now: a later call that overwrites da does not change it.  Taking its
+     value signals the failure of the call that writes da, if it failed."
     (device-array-check-live 'device-get-async da)
-    (device-storage-download-async (device-array-device da) (%device-array-storage da)
-                                   (device-array-shape da) (device-array-dtype da)))
+    (let ((fut (device-storage-download-async (device-array-device da) (%device-array-storage da)
+                                              (device-array-shape da) (device-array-dtype da)))
+          (c (device-array-completion da)))
+      (if c
+          (make-array-future (future-device fut)
+                             (lambda () (and (ready? fut) (ready? c)))
+                             (lambda () (let ((v (future-value fut))) (block-until-ready! c) v))
+                             (future-description fut))
+          fut)))
 
   (define (device-array-free! da)
     "Releases the memory of the device array da now; da cannot be used

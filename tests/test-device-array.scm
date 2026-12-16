@@ -364,6 +364,21 @@
          vals)))
    device: mock-device residency?: #t))
 
+(test-group "the completion of the call that writes a device array"
+  (let* ((done #f)
+         (c (make-completion "a call in flight" mock-device (lambda () done)
+                             (lambda () (set! done #t) (error 'mock "the call failed"))))
+         (y (make-device-array mock-device (copy-concrete-array x0) '(2 3) 'f64 '(output f y 1) c)))
+    (test-assert "a device array whose call is in flight is not ready" (not (ready? y)))
+    (let ((cp (device-copy y)))
+      (test-assert "a copy does not wait for that call" (not done))
+      (test-assert "and carries its completion" (eq? c (device-array-completion cp))))
+    (let ((fut (device-get-async y)))
+      (test-assert "an array future of it does not wait either" (not done))
+      (let ((e (error-of (lambda () (future-value fut)))))
+        (test-assert "taking its value signals the failure of the call"
+                     (and e (substring-index "the call failed" (message-of e))))))))
+
 (test-group "a backend that keeps values on its device"
   (let* ((f (make-f wrt: '(w) loss: 'loss donate: '((z . x))))
          (host (let-values (((o g) (ssa-function-call (make-f wrt: '(w) loss: 'loss) `((x . ,x0) (w . ,w0)) copy?: #t)))

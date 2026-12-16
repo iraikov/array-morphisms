@@ -2202,7 +2202,9 @@
 ;;   wait?       true when the call waits for its work before returning
 ;;   loop        #f, or the description of a device loop
 ;;   completion  set by the backend: the completion of the call, or #f when
-;;               the call has finished
+;;               the call has finished.  The device arrays the backend
+;;               returns for the call carry this completion, so that waiting
+;;               on one of them waits for the call and reports its failure
 (define-record-type call-request
   (make-call-request function call bindings arguments keep fetch donations wait? loop completion)
   call-request?
