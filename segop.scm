@@ -2209,7 +2209,10 @@
 ;;               device array consumes it (device-array-consume!) and
 ;;               then owns the storage; a donated device array still live
 ;;               after the call is consumed by the caller, which drops its
-;;               storage without releasing it.  When the call fails after
+;;               storage without releasing it.  A donated argument that the
+;;               program does not read has no constant and is not listed:
+;;               the caller consumes its device array and releases the
+;;               storage (device-storage-release!).  When the call fails after
 ;;               its work was queued, the caller marks each donated device
 ;;               array still live as failed
 ;;   wait?       true when the call waits for its work before returning

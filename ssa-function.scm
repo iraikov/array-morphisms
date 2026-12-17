@@ -766,11 +766,15 @@
                                    (if (integer? (cdr g)) (host-result m) m)))))
                      (spec-grads spec))))
           ;; The device arrays bound to donated arguments now belong to the
-          ;; call.
+          ;; call.  The program does not read an argument that has no
+          ;; constant, so the backend never received its device array: its
+          ;; storage is released, and a backend can give the memory to the
+          ;; output it was donated to in the next call.
           (for-each (lambda (p)
                       (let ((b (assq (cdr p) bindings)))
                         (when (and b (device-array? (cdr b)) (device-array-live? (cdr b)))
-                          (device-array-consume! (cdr b) fname n (cdr p)))))
+                          (device-array-consume! (cdr b) fname n (cdr p)
+                                                 (and request (not (cdr (assq (cdr p) (spec-arg-cids spec)))))))))
                     (ssa-function-donate f))
           (values outputs gradients completion)))))
 

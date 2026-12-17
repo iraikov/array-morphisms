@@ -249,11 +249,13 @@
   (define (device-array-failed? da)
     (let ((s (device-array-state da))) (and (pair? s) (eq? (car s) 'failed))))
 
-  (define (device-array-consume! da function call argument)
+  (define (device-array-consume! da function call argument #!optional (release? #f))
     "Marks da as consumed by call number call of function, which it was
-     donated to as argument; its storage now belongs to that call."
-    (device-array-state-set! da (list 'consumed function call argument))
-    (device-array-storage-set! da #f))
+     donated to as argument.  Its storage now belongs to that call, or,
+     when release? is true, is released to its device, for a call that
+     does not use it."
+    (if release? (release! da) (device-array-storage-set! da #f))
+    (device-array-state-set! da (list 'consumed function call argument)))
 
   (define (device-array-fail! da function call message)
     "Marks da as belonging to call number call of function, which failed

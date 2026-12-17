@@ -64,8 +64,10 @@
   (and (string? m) (not (substring-index "cid-" m)) (not (substring-index "#<" m))))
 
 ;; A stand-in device, distinct from the host, whose storage are host
-;; arrays of its own.  It counts the downloads of its arrays.
+;; arrays of its own.  It counts the downloads of its arrays and keeps the
+;; storage released to it.
 (define mock-downloads 0)
+(define mock-released '())
 
 (define mock-device
   (object
@@ -81,7 +83,8 @@
     (set! mock-downloads (+ mock-downloads 1))
     (let ((a (copy-concrete-array storage)))
       (make-array-future self (lambda () #t) (lambda () a) "a copy from the stand-in device")))
-   ((device-storage-copy self storage shape dtype) (copy-concrete-array storage))))
+   ((device-storage-copy self storage shape dtype) (copy-concrete-array storage))
+   ((device-storage-release! self storage) (set! mock-released (cons storage mock-released)))))
 
 (define x0 (da-arr (da-seq 6 1.0) '(2 3)))
 (define w0 (da-arr (da-seq 12 0.5) '(3 4)))
@@ -437,6 +440,22 @@
           (let-values (((o2 g2) (ssa-function-call f `((x . ,(cdr (assq 'z o))) (w . ,w)))))
             (test "a later call replays on the device, threading the donated output"
                   (map (lambda (v) (+ v 2.0)) (da-list x0)) (value-list (cdr (assq 'z o2))))))))
+    ;; y is donated to u, which the function does not read.
+    (parameterize ((current-device-backend backend))
+      (let* ((g (make-f donate: '((z . x) (y . u))))
+             (u (device-put (da-arr (iota 8) '(2 4)) mock-device))
+             (u-storage (device-array-storage u))
+             (x (device-put x0 mock-device))
+             (x-storage (device-array-storage x)))
+        (set! mock-released '())
+        (let-values (((o gr) (ssa-function-call g `((x . ,x) (w . ,(device-put w0 mock-device)) (u . ,u)))))
+          (test "a donated argument the function does not read is not in the request" 1
+                (length (call-request-donations last-request)))
+          (test-assert "it is consumed" (device-array-consumed? u))
+          (test-assert "and its storage released to the device" (memq u-storage mock-released))
+          (test-assert "a donated argument the backend did not take is consumed without releasing its storage"
+                       (and (device-array-consumed? x) (not (memq x-storage mock-released))))
+          (test "the output is the host's" (car host) (value-list (cdr (assq 'y o)))))))
     (parameterize ((current-device-backend backend))
       (let* ((x (device-put x0 mock-device)) (w (device-put w0 mock-device))
              (z (let-values (((o g) (ssa-function-call f `((x . ,x) (w . ,w))))) (cdr (assq 'z o)))))
