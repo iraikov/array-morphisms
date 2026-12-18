@@ -103,13 +103,18 @@
 ;;; argument through its own closure as well as through its variable, as
 ;;; a model whose layers hold their parameters does: an array passed as an
 ;;; argument is the same program constant wherever the expression uses
-;;; it.
+;;; it.  A device array on another device has no contents on the host to
+;;; trace on, so a call that traces such a function signals an error when
+;;; it binds one: bind the host arrays for the first call of each argument
+;;; shape, and device arrays from then on.
 
 (module array-morphisms-function
 
   (make-ssa-function
    ssa-function?
    ssa-function-name
+   ssa-function-loss
+   ssa-function-trace-with-arguments?
    ssa-function-call
    ssa-function-call/async
    ssa-function-loop
@@ -124,6 +129,7 @@
   (import scheme
           (chicken base)
           (chicken format)
+          (only (chicken string) string-intersperse)
           (only (scheme time) current-jiffy jiffies-per-second)
           (only srfi-1 filter filter-map find any every delete iota take
                 list-index delete-duplicates remove)
@@ -226,7 +232,8 @@
      a single specialization.  With TRACE-WITH-ARGUMENTS? true, the
      expression is built on the first call's argument arrays rather than
      on placeholders, so that BUILD may also reach arguments through its
-     closure.
+     closure.  Such a call must then bind host arrays (or device arrays
+     on the host): a device array on another device is an error.
 
      DONATE lists pairs (output . argument): the output may be written
      into the memory of the device array bound to the argument, which the
@@ -313,6 +320,23 @@
     ;; The arrays the expression is built on, in key order: fresh zero
     ;; arrays, or with trace-with-arguments? the bound arrays themselves
     ;; when they are row-major and not already used by another argument.
+    (when (ssa-function-trace-with-arguments? f)
+      (let ((remote (filter (lambda (b)
+                              (and (device-array? (cdr b)) (not (host-device? (device-array-device (cdr b))))))
+                            bindings)))
+        (when (pair? remote)
+          (let ((fname (ssa-function-name f)))
+            (device-array-error
+             'ssa-function-call fname 'trace-on-device
+             (map (lambda (b)
+                    (make-problem (car b) 'trace-on-device "an array on the host"
+                                  "a device array on another device" (device-array-history-text (cdr b))))
+                  remote)
+             (sprintf "~a: this call compiles the function for new argument shapes, and the function is traced on its arguments, but ~a bound to device arrays on another device, which have no contents on the host to trace on. Its build may reach those arguments through its own closure as well, so tracing on stand-in arrays would make them constants. Bind the host arrays for the first call of each argument shape, and the device arrays from then on."
+                     fname
+                     (if (= 1 (length remote))
+                         (sprintf "~a is" (car (car remote)))
+                         (sprintf "~a are" (string-intersperse (map (lambda (b) (symbol->string (car b))) remote) ", ")))))))))
     (let loop ((key key) (seen '()) (acc '()))
       (if (null? key)
           (reverse acc)

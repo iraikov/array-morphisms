@@ -411,6 +411,35 @@
         (test-assert "taking its value signals the failure of the call"
                      (and e (substring-index "the call failed" (message-of e))))))))
 
+(test-group "a device array written in place after its call"
+  (let* ((done #f)
+         (c (make-completion "an update in flight" mock-device (lambda () done) (lambda () (set! done #t))))
+         (p (make-device-array mock-device (copy-concrete-array x0) '(2 3) 'f64 '(put "weights"))))
+    (test-assert "a put device array is ready" (ready? p))
+    (device-array-written-by! p c)
+    (test-assert "after written-by! it waits for that work" (not (ready? p)))
+    (test-assert "and carries its completion" (eq? c (device-array-completion p)))
+    (test "reading it waits for the work" (da-list x0) (begin (device-get p) (if done (da-list x0) '())))
+    (device-array-free! p)
+    (test "a freed device array cannot be given a writer" 'freed
+          (let ((e (error-of (lambda () (device-array-written-by! p c))))) (and e (device-array-error-kind e))))))
+
+(test-group "functions traced on their arguments"
+  (let* ((f (make-f wrt: '(w) loss: 'loss trace-with-arguments?: #t))
+         (x (device-put x0 mock-device))
+         (w (device-put w0 mock-device))
+         (e (parameterize ((current-device-backend (make-mock-backend)))
+              (error-of (lambda () (ssa-function-call f `((x . ,x) (w . ,w))))))))
+    (test "a first call binding device arrays of another device is refused" 'trace-on-device
+          (and e (device-array-error? e) (device-array-error-kind e)))
+    (test-assert "the message names the function and both arguments, in plain words"
+                 (and e (substring-index "f:" (message-of e)) (substring-index "x, w are" (message-of e))
+                      (substring-index "Bind the host arrays" (message-of e)) (plain-message? (message-of e))))
+    (test "no specialization was made" '() (ssa-function-specializations f))
+    (let-values (((o g) (ssa-function-call f `((x . ,x0) (w . ,(device-put w0 (host-device)))) copy?: #t)))
+      (test-assert "a first call binding host arrays, or device arrays on the host, is traced"
+                   (pair? (ssa-function-specializations f))))))
+
 (test-group "a backend that keeps values on its device"
   (let* ((f (make-f wrt: '(w) loss: 'loss donate: '((z . x))))
          (host (let-values (((o g) (ssa-function-call (make-f wrt: '(w) loss: 'loss) `((x . ,x0) (w . ,w0)) copy?: #t)))

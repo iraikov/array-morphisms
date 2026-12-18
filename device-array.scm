@@ -46,7 +46,7 @@
    device-array-free!
    device-get device-get-async
    make-device-array device-array-storage device-array-consume! device-array-fail!
-   device-array-origin-set!
+   device-array-origin-set! device-array-written-by!
    device-array-check-live
 
    ;; futures and completions
@@ -256,6 +256,14 @@
      does not use it."
     (if release? (release! da) (device-array-storage-set! da #f))
     (device-array-state-set! da (list 'consumed function call argument)))
+
+  (define (device-array-written-by! da completion)
+    "Records that the work of completion, queued after the call that wrote
+     the live device array da, writes da in place: reading da then waits
+     for that work.  For implementations of devices that update a device
+     array outside a call of a compiled function, as an optimizer does."
+    (device-array-check-live 'device-array-written-by! da)
+    (device-array-completion-set! da completion))
 
   (define (device-array-fail! da function call message)
     "Marks da as belonging to call number call of function, which failed
