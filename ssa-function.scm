@@ -38,8 +38,12 @@
 ;;; not a buffer of a morphism context; otherwise it is first copied into
 ;;; a buffer that the specialization keeps for that argument.  Arrays the
 ;;; build procedure takes from its own closure, rather than from its
-;;; arguments, stay constants of the program and are read in place on
-;;; every call.
+;;; arguments, stay constants of the program.  On the host they are read in
+;;; place on every call.  On another device, the backend may copy such an
+;;; array to the device on the first call and read that copy until another
+;;; array takes its place, so a change made to it in place after that call
+;;; is not seen there; pass an array that changes between calls as an
+;;; argument.
 ;;;
 ;;; Gradients.  With WRT, the gradients are those of the scalar output
 ;;; named by LOSS (seeded with 1), plus, for every output named in
