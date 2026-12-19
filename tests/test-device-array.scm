@@ -140,7 +140,7 @@
 ;;;; ============================================================
 
 (test-group "calls with device arrays"
-  (let* ((f (make-f wrt: '(w) loss: 'loss))
+  (let* ((f (make-f wrt: '(w) scalar-output: 'loss))
          (host-out (let-values (((o g) (ssa-function-call f `((x . ,x0) (w . ,w0)) copy?: #t)))
                      (list (da-list (cdr (assq 'y o))) (da-list (cdr (assq 'w g))))))
          (x (device-put x0 (host-device)))
@@ -221,7 +221,7 @@
     (test-assert "observing an output not declared is refused"
                  (error-of (lambda () (ssa-function-call f `((x . ,x0)) observe: '(y)))))
     (test-assert "an observed output cannot be the loss"
-                 (error-of (lambda () (make-ssa-function (lambda (a) a) observe: '(l) loss: 'l wrt: '(x)))))))
+                 (error-of (lambda () (make-ssa-function (lambda (a) a) observe: '(l) scalar-output: 'l wrt: '(x)))))))
 
 (test-group "location errors"
   (let* ((f (make-f))
@@ -425,7 +425,7 @@
           (let ((e (error-of (lambda () (device-array-written-by! p c))))) (and e (device-array-error-kind e))))))
 
 (test-group "functions traced on their arguments"
-  (let* ((f (make-f wrt: '(w) loss: 'loss trace-with-arguments?: #t))
+  (let* ((f (make-f wrt: '(w) scalar-output: 'loss trace-with-arguments?: #t))
          (x (device-put x0 mock-device))
          (w (device-put w0 mock-device))
          (e (parameterize ((current-device-backend (make-mock-backend)))
@@ -441,8 +441,8 @@
                    (pair? (ssa-function-specializations f))))))
 
 (test-group "a backend that keeps values on its device"
-  (let* ((f (make-f wrt: '(w) loss: 'loss donate: '((z . x))))
-         (host (let-values (((o g) (ssa-function-call (make-f wrt: '(w) loss: 'loss) `((x . ,x0) (w . ,w0)) copy?: #t)))
+  (let* ((f (make-f wrt: '(w) scalar-output: 'loss donate: '((z . x))))
+         (host (let-values (((o g) (ssa-function-call (make-f wrt: '(w) scalar-output: 'loss) `((x . ,x0) (w . ,w0)) copy?: #t)))
                  (list (da-list (cdr (assq 'y o))) (da-list (cdr (assq 'z o))) (da-list (cdr (assq 'w g))))))
          (backend (make-mock-backend)))
     (parameterize ((current-device-backend backend))

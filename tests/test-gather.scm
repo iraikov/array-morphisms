@@ -547,7 +547,7 @@
     `((loss . ,(am:var-sum (am:var* g (cdr (assq 'C args))))) (g . ,g))))
 
 (test-group "SSA functions with indices as arguments"
-  (let* ((f (make-ssa-function ga-fn-build wrt: '(T) loss: 'loss))
+  (let* ((f (make-ssa-function ga-fn-build wrt: '(T) scalar-output: 'loss))
          (T (ga-arr '(6 3) 'f64 1))
          (check (lambda (ilst idt)
                   (let ((ids (ga-ids ilst '(5) idt)))

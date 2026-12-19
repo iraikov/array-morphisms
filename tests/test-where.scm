@@ -81,7 +81,7 @@
                (let ((get (lambda (n) (cdr (assq n args)))))
                  `((loss . ,(am:var-sum (am:var* (am:var-where (am:var-value (get 'c)) (get 'a) (get 'b))
                                                  (get 'w)))))))
-             wrt: '(a b) loss: 'loss name: 'sel))
+             wrt: '(a b) scalar-output: 'loss name: 'sel))
          (call (lambda ()
                  (let-values (((o g) (ssa-function-call f `((c . ,c0) (a . ,a0) (b . ,b0) (w . ,w0)) copy?: #t)))
                    (list (w-list (cdr (assq 'loss o))) (w-list (cdr (assq 'a g))) (w-list (cdr (assq 'b g))))))))

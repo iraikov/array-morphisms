@@ -11,7 +11,7 @@
 ;;;        (let ((h (var-matmul (cdr (assq 'x args)) (cdr (assq 'w args)))))
 ;;;          `((loss . ,(var-mean (var* h h)))
 ;;;            (h . ,(var-stop-gradient h)))))
-;;;      wrt: '(w) loss: 'loss))
+;;;      wrt: '(w) scalar-output: 'loss))
 ;;;
 ;;;   (ssa-function-call f `((x . ,x-array) (w . ,w-array)))
 ;;;     => two values: the outputs, an alist from output names to arrays,
@@ -46,7 +46,7 @@
 ;;; argument.
 ;;;
 ;;; Gradients.  With WRT, the gradients are those of the scalar output
-;;; named by LOSS (seeded with 1), plus, for every output named in
+;;; named by SCALAR-OUTPUT (seeded with 1), plus, for every output named in
 ;;; COTANGENTS, the vector-Jacobian product with the array given for that
 ;;; output at the call.  An argument in WRT that no gradient reaches gets
 ;;; zeros.  Values passed through var-stop-gradient carry no gradient.
@@ -113,7 +113,7 @@
   (make-ssa-function
    ssa-function?
    ssa-function-name
-   ssa-function-loss
+   ssa-function-scalar-output
    ssa-function-trace-with-arguments?
    ssa-function-call
    ssa-function-call/async
@@ -154,13 +154,13 @@
   ;;; ================================================================
 
   (define-record-type ssa-function
-    (%make-ssa-function name build wrt loss cotangents max-specializations context
+    (%make-ssa-function name build wrt scalar-output cotangents max-specializations context
                         trace-with-arguments? specs donate observe calls loop-fns)
     ssa-function?
     (name ssa-function-name)
     (build ssa-function-build)
     (wrt ssa-function-wrt)                 ; procedure: name -> boolean
-    (loss ssa-function-loss)               ; output name or #f
+    (scalar-output ssa-function-scalar-output) ; output name or #f
     (cotangents ssa-function-cotangents)   ; list of output names, or all
     (max-specializations ssa-function-max-specializations)
     (context ssa-function-context)         ; a morphism context or #f
@@ -207,10 +207,10 @@
   ;;; Construction
   ;;; ================================================================
 
-  (define (make-ssa-function build #!key (wrt '()) (loss #f) (cotangents '())
+  (define (make-ssa-function build #!key (wrt '()) (scalar-output #f) (cotangents '())
                              (max-specializations #f) (context #f)
                              (trace-with-arguments? #f) (name 'ssa-function)
-                             (donate '()) (observe '()))
+                             (donate '()) (observe '()) (loss #f))
     "A compiled function whose expression BUILD makes from its arguments.
 
      BUILD is a procedure of one argument, an association list from
@@ -219,7 +219,7 @@
 
      WRT lists the arguments to differentiate, or is a predicate on
      argument names.  The gradients are those of the scalar output named
-     LOSS, plus the vector-Jacobian products of the outputs named in
+     SCALAR-OUTPUT, seeded with 1, plus the vector-Jacobian products of the outputs named in
      COTANGENTS with the arrays given for them at each call; COTANGENTS
      may also be the symbol all, for every output.  With WRT empty, no
      gradients are computed.  A predicate WRT is consulted on every call,
@@ -244,6 +244,9 @@
     (let ((wrt? (cond ((procedure? wrt) wrt)
                       ((list? wrt) (lambda (n) (and (memq n wrt) #t)))
                       (else (error 'make-ssa-function "wrt must be a list or a predicate" wrt)))))
+      (when loss
+        (error 'make-ssa-function
+               (sprintf "there is no keyword loss:; name the scalar output whose gradients are wanted with scalar-output: '~a" loss)))
       (unless (or (eq? cotangents 'all)
                   (and (list? cotangents) (every symbol? cotangents)))
         (error 'make-ssa-function "cotangents must be a list of output names or all" cotangents))
@@ -257,13 +260,13 @@
       (unless (and (list? observe) (every symbol? observe))
         (error 'make-ssa-function "observe must be a list of output names" observe))
       (for-each (lambda (o)
-                  (when (or (eq? o loss) (and (list? cotangents) (memq o cotangents)))
+                  (when (or (eq? o scalar-output) (and (list? cotangents) (memq o cotangents)))
                     (error 'make-ssa-function
-                           (sprintf "observed output ~a cannot be the loss or have a cotangent" o)))
+                           (sprintf "observed output ~a cannot be the scalar output or have a cotangent" o)))
                   (when (assq o donate)
                     (error 'make-ssa-function (sprintf "observed output ~a cannot be donated" o))))
                 observe)
-      (%make-ssa-function name build wrt? loss cotangents max-specializations context
+      (%make-ssa-function name build wrt? scalar-output cotangents max-specializations context
                           trace-with-arguments? '() donate observe 0 '())))
 
   ;;; ================================================================
@@ -380,12 +383,12 @@
                                o)))
            (_ (check-donations f outs key))
            (out-names (map car outs))
-           (loss (ssa-function-loss f))
+           (scalar (ssa-function-scalar-output f))
            (cots (let ((c (ssa-function-cotangents f)))
                    (if (eq? c 'all) out-names c)))
            (_ (begin
-                (when (and loss (not (memq loss out-names)))
-                  (error 'make-ssa-function "the loss is not an output" loss out-names))
+                (when (and scalar (not (memq scalar out-names)))
+                  (error 'make-ssa-function "the scalar output is not an output" scalar out-names))
                 (for-each (lambda (c)
                             (unless (memq c out-names)
                               (error 'make-ssa-function "a cotangent output is not an output" c)))
@@ -420,17 +423,17 @@
                                      (cons (list-ref fwd-vals (alist-position (car s) outs))
                                            (const-ref (cdr s))))
                                    seed-cids))
-                       (loss-val (and loss (list-ref fwd-vals (alist-position loss outs))))
-                       (extra-names (filter (lambda (n) (not (eq? n loss))) out-names))
+                       (scalar-val (and scalar (list-ref fwd-vals (alist-position scalar outs))))
+                       (extra-names (filter (lambda (n) (not (eq? n scalar))) out-names))
                        (extras (map (lambda (n) (list-ref fwd-vals (alist-position n outs)))
                                     extra-names))
-                       (joint (ssa-vjp fwd params loss-val extra-outputs: extras seeds: seeds))
-                       (base (if loss 1 0))
+                       (joint (ssa-vjp fwd params scalar-val extra-outputs: extras seeds: seeds))
+                       (base (if scalar 1 0))
                        (np (length params)))
-                  (unless (or loss (pair? cots))
-                    (error 'make-ssa-function "gradients need a loss or cotangent outputs"))
+                  (unless (or scalar (pair? cots))
+                    (error 'make-ssa-function "gradients need a scalar output or cotangent outputs"))
                   (values joint
-                          (append (if loss (list (cons loss 0)) '())
+                          (append (if scalar (list (cons scalar 0)) '())
                                   (map (lambda (n i) (cons n (+ base np i)))
                                        extra-names (iota (length extra-names))))
                           (map (lambda (n)
@@ -1196,7 +1199,7 @@
        (gradients (name . g) ...), for each differentiated argument, the
           index of its gradient in the program's outputs, or the zero
           array returned for an argument that no gradient reaches;
-       (loss . name), the loss output, or #f."
+       (scalar-output . name), the output seeded with 1, or #f."
     (let* ((key (binding-key bindings))
            (wrt-names (filter (ssa-function-wrt f) (map car key)))
            (s (find (lambda (s) (and (equal? (spec-key s) key)
@@ -1207,7 +1210,7 @@
              (arguments . ,(spec-arg-cids s))
              (outputs . ,(spec-outputs s))
              (gradients . ,(spec-grads s))
-             (loss . ,(and (pair? wrt-names) (ssa-function-loss f)))))))
+             (scalar-output . ,(and (pair? wrt-names) (ssa-function-scalar-output f)))))))
 
   (define (ssa-function-stats f)
     "One association list per specialization of F, most recently used

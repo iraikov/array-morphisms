@@ -554,7 +554,7 @@ respect to some of its arguments:
      (let ((h (var-tanh (var-matmul (cdr (assq 'x args)) (cdr (assq 'w args))))))
        `((loss . ,(var-mean (var* h h)))
          (h . ,(var-stop-gradient h)))))
-   wrt: '(w) loss: 'loss))
+   wrt: '(w) scalar-output: 'loss))
 
 (let-values (((outputs grads) (ssa-function-call f `((x . ,x) (w . ,w)))))
   ;; outputs: ((loss . array) (h . array)); grads: ((w . array))
@@ -574,9 +574,10 @@ respect to some of its arguments:
   passed back as an argument.
 - **Gradients.** `wrt:` names the arguments to differentiate, or is a
   predicate on names. The gradients are those of the scalar output named
-  by `loss:`, plus, for each output named in `cotangents:` (or every output,
-  with `cotangents: 'all`), the vector-Jacobian product with the array the
-  call gives for it in its own `cotangents:`.
+  by `scalar-output:` (seeded with 1), plus, for each output named in
+  `cotangents:` (or every output, with `cotangents: 'all`), the
+  vector-Jacobian product with the array the call gives for it in its own
+  `cotangents:`.
 - **Outputs** live in the specialization's buffers until its next call.
   `copy?: #t` returns copies, and `into:` writes chosen outputs into given
   vectors.

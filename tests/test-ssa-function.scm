@@ -318,7 +318,7 @@
 
 (test-group "SSA functions: gradients"
 
-  (let ((f (make-ssa-function net-build wrt: '(w b) loss: 'loss)))
+  (let ((f (make-ssa-function net-build wrt: '(w b) scalar-output: 'loss)))
     (test-assert "gradients match finite differences on every call"
       (every (lambda (k)
                (let ((a (net-args k)))
@@ -336,14 +336,14 @@
                                                          (map (lambda (e) (cons (car e) (am:make-var (cdr e) #f)))
                                                               a)))))))))))
 
-  (let ((f (make-ssa-function net-build wrt: (lambda (name) (memq name '(w))) loss: 'loss)))
+  (let ((f (make-ssa-function net-build wrt: (lambda (name) (memq name '(w))) scalar-output: 'loss)))
     (test-assert "wrt may be a predicate"
       (let-values (((o g) (ssa-function-call f (net-args 0))))
         (equal? (map car g) '(w)))))
 
   (test-assert "an argument in wrt that the outputs do not use gets zeros"
     (let ((f (make-ssa-function (lambda (args) `((loss . ,(am:var-sum (arg args 'x)))))
-                                wrt: '(x u) loss: 'loss)))
+                                wrt: '(x u) scalar-output: 'loss)))
       (let-values (((o g) (ssa-function-call f `((x . ,(arr '(1.0 2.0) '(2)))
                                                  (u . ,(arr '(5.0 6.0 7.0) '(3)))))))
         (and (close? (to-list (arg g 'x)) '(1.0 1.0))
@@ -354,7 +354,7 @@
          (g-ref (make-ssa-function
                  (lambda (args)
                    `((loss . ,(am:var-sum (am:var* (cdr (assq 'h (net-build args))) (arg args 'c))))))
-                 wrt: '(w) loss: 'loss)))
+                 wrt: '(w) scalar-output: 'loss)))
     (test-assert "cotangent mode equals the gradient of sum(c * output)"
       (let ((a (net-args 1)))
         (let-values (((o g) (ssa-function-call f a cotangents: `((h . ,(arr c-list '(2 4))))))
@@ -418,12 +418,12 @@
                       (z-live (iterate z w x)))
                  `((loss . ,(am:var-sum (am:var* z-live z-live)))
                    (z . ,(am:var-stop-gradient z-live)))))
-             wrt: '(w) loss: 'loss))
+             wrt: '(w) scalar-output: 'loss))
          (live (make-ssa-function
                 (lambda (args)
                   (let ((z (iterate (arg args 'z) (arg args 'w) (arg args 'x))))
                     `((loss . ,(am:var-sum (am:var* z z))))))
-                wrt: '(w) loss: 'loss))
+                wrt: '(w) scalar-output: 'loss))
          (detached (make-ssa-function
                     (lambda (args)
                       `((z . ,(iterate (iterate (arg args 'z) (arg args 'w) (arg args 'x))
@@ -443,7 +443,7 @@
   ;; The predicate is read on every call: the arguments it selects are
   ;; part of what identifies a specialization.
   (let* ((chosen '(w))
-         (f (make-ssa-function net-build wrt: (lambda (n) (and (memq n chosen) #t)) loss: 'loss))
+         (f (make-ssa-function net-build wrt: (lambda (n) (and (memq n chosen) #t)) scalar-output: 'loss))
          (a (net-args 1)))
     (let-values (((o g) (ssa-function-call f a)))
       (test "the first call differentiates w" '(w) (map car g)))
@@ -512,7 +512,7 @@
          (build (lambda (args)
                   (let ((h (am:var-tanh (am:var-matmul (arg args 'x) captured))))
                     `((loss . ,(am:var-sum (am:var* h h)))))))
-         (f (make-ssa-function build wrt: '(w) loss: 'loss trace-with-arguments?: #t))
+         (f (make-ssa-function build wrt: '(w) scalar-output: 'loss trace-with-arguments?: #t))
          (x (arr (seq 6 1.0 0.2) '(2 3)))
          (fd-loss (lambda (wl)
                     (let ((h (map (lambda (i)
@@ -551,7 +551,7 @@
         (close? (out o 'y) '(10.0 18.0))))))
 
 (test-group "SSA functions: describing a specialization"
-  (let* ((f (make-ssa-function net-build wrt: '(w b) loss: 'loss))
+  (let* ((f (make-ssa-function net-build wrt: '(w b) scalar-output: 'loss))
          (a (net-args 0)))
     (test "no specialization before the first call" #f (ssa-function-specialization f a))
     (let-values (((o g) (ssa-function-call f a)))
@@ -565,7 +565,7 @@
         (test "the outputs and gradients are named as the call returns them"
           (list (map car o) (map car g))
           (list (map car (cdr (assq 'outputs d))) (map car (cdr (assq 'gradients d)))))
-        (test "the loss" 'loss (cdr (assq 'loss d)))
+        (test "the scalar output" 'loss (cdr (assq 'scalar-output d)))
         (test-assert "positions index the program's outputs"
           (every (lambda (e) (and (integer? (cdr e)) (< (cdr e) (length outputs))))
                  (append (cdr (assq 'outputs d)) (cdr (assq 'gradients d)))))
@@ -574,6 +574,10 @@
                             `((x) (w) (b)))))
             (and (not (ssa-function-specialization f other))
                  (eq? prog (cdr (assq 'program (ssa-function-specialization f a)))))))))))
+
+(test-group "SSA functions: the scalar output keyword"
+  (test-error "the keyword loss: is refused rather than ignored"
+              (make-ssa-function net-build wrt: '(w) loss: 'loss)))
 
 (test-group "SSA functions: unused arguments"
   (let ((f (make-ssa-function (lambda (args) `((y . ,(am:var-exp (arg args 'x))))))))
