@@ -12,6 +12,7 @@ A CHICKEN Scheme library for numerical arrays. Operations build expressions that
 - **BLAS**: matrix products and convolutions run on a pluggable BLAS backend.
 - **Kernel backends**: pluggable whole-array kernels for activations, arithmetic, reductions and copies, which give the same results as the Scheme loops they replace.
 - **Scans**: cumulative sums, products, maxima and minima along an axis, and scans with your own combining expression; each value equals that of a plain loop.
+- **Devices**: device arrays keep values on a device between calls of a compiled function, with the host as a device of its own; `array-morphisms-gpu` adds OpenCL and CUDA devices.
 - **Frame lifting**: apply a function to every cell of a frame (every example of a batch, or every attention head) as one computation; each cell gets exactly the values it would get on its own.
 - **Element types**: f64, f32, s64 and s32.
 - **Category-theoretic model**: array computations as morphisms, maps that preserve the structure of arrays.
@@ -578,6 +579,8 @@ respect to some of its arguments:
   `cotangents:` (or every output, with `cotangents: 'all`), the
   vector-Jacobian product with the array the call gives for it in its own
   `cotangents:`.
+  There is no `loss:` keyword: `make-ssa-function` refuses it, and its
+  message says to name the output with `scalar-output:`.
 - **Outputs** live in the specialization's buffers until its next call.
   `copy?: #t` returns copies, and `into:` writes chosen outputs into given
   vectors.
@@ -593,6 +596,529 @@ trace times, its call count, its replay plan, the arguments it
 differentiates and the arguments its program does not read.
 nanograd's `make-am-function` wraps SSA functions for tensors and
 variable trees.
+Arguments may also be device arrays, which keep values on a device
+between calls; see Device arrays and backends.
+
+## Device arrays and backends
+
+A device array keeps a value on a device between calls, so a program
+that calls the same function many times on a GPU does not copy its
+weights and state back and forth on every call. The device interface
+(`array-morphisms-device-array`) is the same for every device. The host
+is a device too, `(host-device)`, so code written against device arrays
+runs, and can be tested, without a GPU. Other devices come from device
+backends, such as the OpenCL and CUDA devices of `array-morphisms-gpu`.
+
+All the examples below run in `csi` on the host device.
+
+### Device arrays and the host device
+
+A device array is an opaque value for one array on one device. It knows
+its shape, its dtype, its device and its history, and its contents are
+read only through `device-get` or `device-get-async`:
+
+```scheme
+(import array-morphisms-core array-morphisms-device-array)
+
+(define dev (host-device))
+(define a (morph-from-list '(1.0 2.0 3.0 4.0 5.0 6.0) '(2 3) 'f64))
+
+(define x (device-put a dev label: "batch"))   ; a copy of a on dev
+(device-array-shape x)                 ; => (2 3)
+(device-array-dtype x)                 ; => f64
+(device-array-describe x)
+;; => "f64 (2 3) on host, put on the device with label \"batch\"."
+(morph->list (device-get x))           ; => ((1.0 2.0 3.0) (4.0 5.0 6.0))
+
+(define z (device-zeros dev '(2 2) 'f32))
+(morph->list (device-get z))           ; => ((0.0 0.0) (0.0 0.0))
+
+(define c (device-copy x label: "ema"))
+(device-array-free! x)
+(morph->list (device-get c))           ; => ((1.0 2.0 3.0) (4.0 5.0 6.0))
+(device-array-describe c)
+;; => "f64 (2 3) on host, copied with label \"ema\" from an f64 (2 3)
+;;     array (put on the device with label \"batch\")."
+(device-array-describe x)
+;; => "f64 (2 3) on host, put on the device with label \"batch\", freed."
+```
+
+- `device-put` copies a host array to a device. `label:` names the
+  array in its history and in messages.
+- `device-get` waits for the call that writes the array and returns its
+  contents as a fresh host array. With `into:`, a typed vector of the
+  array's dtype, it writes the contents into that vector instead.
+- `device-zeros` makes an array of zeros on a device, and `device-copy`
+  a new array with the same contents on the same device.
+- `device-array-free!` releases an array's memory now. A device array
+  that is collected releases its memory too, so `device-array-free!` is
+  for memory that is needed again before the next collection.
+- A device array's history says where it came from (put, zeros, copy,
+  output or gradient of a call, output of a loop) and what became of it
+  (live, freed, consumed by a call, or written by a call that failed).
+  `device-array-describe` gives it as one sentence, and
+  `device-array-live?`, `device-array-consumed?` and
+  `device-array-failed?` test the state.
+
+On the host device a device array holds a private copy of its array, and
+every call finishes before it returns, so every value is ready at once.
+
+### What a call returns
+
+An SSA function (see SSA Functions) takes device arrays as arguments as
+well as host arrays. A call runs on the device of its device arrays, and
+all the device arrays of one call must be on one device. With no device
+arrays, the call runs on the device of the registered backend that takes
+device arrays, uploading its host-array arguments, or else on the host.
+
+The call options choose what form each output comes back in:
+
+| Option | The output comes back as |
+|---|---|
+| (none) | a host array, overwritten by the next call unless `copy?: #t` |
+| `keep: '(name ...)` | a device array on the call's device |
+| `keep-gradients: #t` | every gradient as a device array |
+| `fetch: '(name ...)` | an array future: a host copy that the caller takes with `future-value` when it needs it |
+| `observe: '(name ...)` | computes outputs declared with `observe:` in `make-ssa-function`; other calls do not compute them at all |
+
+```scheme
+(import array-morphisms-core array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+(define (arg name args) (cdr (assq name args)))
+
+(define f
+  (make-ssa-function
+   (lambda (args)
+     (let ((y (var-matmul (arg 'x args) (arg 'w args))))
+       `((loss . ,(var-mean (var* y y)))
+         (y . ,y)
+         (y-sum . ,(var-sum y)))))
+   wrt: '(w) scalar-output: 'loss observe: '(y-sum) name: 'f))
+
+(define dev (host-device))
+(define x (device-put (morph-from-list '(1.0 2.0 3.0 4.0) '(2 2) 'f64) dev label: "batch"))
+(define w (device-put (morph-from-list '(0.5 0.0 0.0 0.5) '(2 2) 'f64) dev label: "weights"))
+
+(define-values (outs grads)
+  (ssa-function-call f `((x . ,x) (w . ,w))
+                     keep: '(y) keep-gradients: #t fetch: '(loss)))
+
+(device-array-describe (cdr (assq 'y outs)))
+;; => "f64 (2 2) on host, output y of f call 1."
+(morph->list (future-value (cdr (assq 'loss outs))))   ; => 1.875
+(device-array-describe (cdr (assq 'w grads)))
+;; => "f64 (2 2) on host, the gradient for argument w of f call 1."
+(map car outs)                                          ; => (loss y)
+
+(define-values (outs2 grads2)
+  (ssa-function-call f `((x . ,x) (w . ,w)) observe: '(y-sum)))
+(morph->list (cdr (assq 'y-sum outs2)))                 ; => 5.0
+```
+
+- A call with `observe:` uses a specialization of its own; the
+  specialization that the other calls use is not changed. An observed
+  output cannot be the scalar output, have a cotangent or be donated.
+- `ssa-function-call` waits for its work. A device array or future it
+  returns is ready, except for later work that writes it.
+
+### Donation and consumed arrays
+
+`donate:` in `make-ssa-function` lists pairs `(output . argument)`. The
+output may be written into the memory of the device array bound to the
+argument, and the call then consumes that device array. This is how a
+state, such as a recurrent state or the parameters of a model, is
+updated on a device without a second buffer:
+
+```scheme
+(import (chicken condition)
+        array-morphisms-core array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+;; One step of s <- 0.5 s + u.  The output s is written into the memory
+;; of the argument s.
+(define step
+  (make-ssa-function
+   (lambda (args)
+     `((s . ,(var+ (var* (cdr (assq 's args))
+                         (make-var (morph-from-list '(0.5 0.5) '(2) 'f64) #f))
+                   (cdr (assq 'u args))))))
+   donate: '((s . s)) name: 'step))
+
+(define dev (host-device))
+(define u (device-put (morph-from-list '(1.0 2.0) '(2) 'f64) dev label: "u"))
+(define s0 (device-put (morph-from-list '(0.0 0.0) '(2) 'f64) dev label: "s0"))
+
+(define-values (outs grads) (ssa-function-call step `((s . ,s0) (u . ,u))))
+(define s1 (cdr (assq 's outs)))           ; a donated output is always a device array
+(morph->list (device-get s1))              ; => (1.0 2.0)
+(device-array-consumed? s0)                ; => #t
+(device-array-describe s0)
+;; => "f64 (2) on host, put on the device with label \"s0\", consumed by
+;;     step call 1 (donated to argument s)."
+
+(handle-exceptions e
+    (list (device-array-error-kind e)              ; => consumed
+          (get-condition-property e 'exn 'message))
+  (device-get s0))
+;; message: "device-get: the device array f64 (2) on host, put on the
+;; device with label \"s0\", consumed by step call 1 (donated to argument
+;; s). Its value can be kept by asking for it with fetch: in the call that
+;; donates it, or with device-get-async before that call."
+
+(define-values (outs2 grads2) (ssa-function-call step `((s . ,s1) (u . ,u))))
+(morph->list (device-get (cdr (assq 's outs2))))   ; => (1.5 3.0)
+```
+
+- `make-ssa-function` checks the form of `donate:`: no output may be
+  donated twice, and no argument may receive two outputs.
+- A specialization checks, when it compiles, that each donated output
+  has the shape and dtype of its argument. The message names both, for
+  example `output s (f64 ()) is donated to argument s (f64 (2))`.
+- A host array bound to a donated argument is not consumed, and the
+  output still comes back as a device array.
+- Using a consumed device array again is an error that names the call
+  that consumed it. To keep its value, fetch the output in the call that
+  donates it, or take `device-get-async` of the array before that call.
+- When a call fails after its work was queued, the device arrays donated
+  to it may be partly overwritten. They are marked as written by a failed
+  call, and using one again is reported with that call's error.
+
+### Calls that do not wait
+
+`ssa-function-call/async` queues a call and returns at once, with three
+values: the outputs, each a device array or, when named in `fetch:`, an
+array future; the gradients, as device arrays; and a completion, which
+stands for the call itself:
+
+```scheme
+(import array-morphisms-core array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+(define (arg name args) (cdr (assq name args)))
+
+(define f
+  (make-ssa-function
+   (lambda (args)
+     (let ((y (var-matmul (arg 'x args) (arg 'w args))))
+       `((loss . ,(var-mean (var* y y))) (y . ,y))))
+   wrt: '(w) scalar-output: 'loss name: 'f))
+
+(define dev (host-device))
+(define x (device-put (morph-from-list '(1.0 2.0 3.0 4.0) '(2 2) 'f64) dev))
+(define w (device-put (morph-from-list '(0.5 0.0 0.0 0.5) '(2 2) 'f64) dev))
+
+(define-values (outs grads done)
+  (ssa-function-call/async f `((x . ,x) (w . ,w)) fetch: '(loss)))
+
+(define loss (cdr (assq 'loss outs)))      ; an array future
+(define y (cdr (assq 'y outs)))            ; a device array
+(define gw (cdr (assq 'w grads)))          ; a device array
+
+(ready? done)                              ; => #t at once on the host
+(completion-description done)              ; => "f call 1 on host"
+(morph->list (future-value loss))          ; waits for the call; => 1.875
+(block-until-ready! done)                  ; waits, and signals the call's error, if any
+
+(define later (device-get-async gw))       ; a copy of gw as it is now
+(morph->list (future-value later))         ; => ((2.5 3.5) (3.5 5.0))
+(morph->list (device-get y))               ; => ((0.5 1.0) (1.5 2.0))
+```
+
+- `ready?` tells, without waiting, whether a device array, an array
+  future or a completion still waits for any work.
+- `block-until-ready!` waits for any of the three and returns it.
+  Waiting signals any error that the work found, so an error found on a
+  device is reported when someone waits.
+- `future-value` waits for an array future and returns its host array.
+  Later calls return the same array.
+- `device-get-async` returns an array future of a device array's
+  contents as they are now: a later call that overwrites the array does
+  not change the future's value.
+- A device array that a call returns carries that call's completion, so
+  `device-get` and `device-copy` wait for, or queue after, the call that
+  writes it.
+
+### Loops
+
+`ssa-function-loop` calls a function again and again. After each
+iteration, every donated output becomes the argument it is donated to;
+the other arguments stay bound. It returns two values: the outputs of
+the last iteration and a completion.
+
+```scheme
+(import (chicken condition)
+        array-morphisms-core array-morphisms-basic-ops array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+(define (arr xs) (morph-from-list xs (list (length xs)) 'f64))
+
+;; Halves x until it is at most tol.  The state is x and done; both are
+;; donated, so each iteration's outputs become the next one's arguments.
+(define halve
+  (make-ssa-function
+   (lambda (args)
+     (let* ((get (lambda (n) (cdr (assq n args))))
+            (x1 (var* (get 'x) (make-var (arr '(0.5)) #f))))
+       `((x . ,x1)
+         (done . ,(make-var (morph>= (var-value (get 'tol)) (var-value x1)) #f)))))
+   donate: '((x . x) (done . done)) name: 'halve))
+
+(define start `((x . ,(arr '(100.0))) (done . ,(arr '(0.0))) (tol . ,(arr '(1.0)))))
+
+(define (iterations outs)
+  (morph->list (device-get (cdr (assq 'loop-iterations outs)))))
+
+;; Until done is not zero, at most 50 iterations.
+(define-values (outs done-c) (ssa-function-loop halve start until: 'done max-steps: 50))
+(block-until-ready! done-c)
+(iterations outs)                                 ; => (7)
+(morph->list (device-get (cdr (assq 'x outs))))   ; => (0.78125)
+
+;; A fixed number of iterations.
+(define-values (outs3 c3) (ssa-function-loop halve start steps: 3))
+(morph->list (device-get (cdr (assq 'x outs3))))  ; => (12.5)
+
+;; Reaching max-steps is an error, unless on-limit: 'stop.
+(handle-exceptions e
+    (device-array-error-kind e)                   ; => loop-limit
+  (ssa-function-loop halve start until: 'done max-steps: 2))
+(define-values (outs2 c2)
+  (ssa-function-loop halve start until: 'done max-steps: 2 on-limit: 'stop))
+(morph->list (device-get (cdr (assq 'x outs2))))  ; => (25.0)
+(device-array-describe (cdr (assq 'x outs2)))
+;; => "f64 (1) on host, output x of a loop of halve after 2 iterations."
+```
+
+- **The state** of a loop is its donated outputs, so a function without
+  `donate:` cannot loop.
+- **`until:`** names a donated output, such as `done` donated to
+  `done`. The loop stops after the first iteration whose `until` output
+  has a first element that is not zero. It runs a variant of the
+  function in which every donated output keeps its argument's value once
+  that argument is not zero, so an iteration after the stop changes
+  nothing.
+- **`steps:`** runs exactly that many iterations, without `until:`.
+- **`max-steps:`** bounds a loop with `until:`. Reaching it signals a
+  device-array error of kind `loop-limit`, whose message says how to
+  stop instead: `on-limit: 'stop` ends the loop there without an error.
+- **The outputs** are those of the last iteration. Donated outputs and
+  those in `keep:` are device arrays, those in `fetch:` array futures,
+  and the others host arrays. They also hold `loop-iterations`, a device
+  array of one s64 element: the number of iterations run. The first
+  iteration always counts; each later one counts when it starts with the
+  `until` argument zero.
+- **On a device whose backend runs loops,** the iterations after the
+  first run on the device, without the host deciding after each one. The
+  loop's errors, `loop-limit` included, are then signalled when its
+  completion is waited on. Such a loop may run iterations after the stop,
+  but the variant it runs keeps every output as the last counted
+  iteration left it, so the outputs equal those of the loop on the host.
+  `estimate:` names a one-element output that estimates the iterations
+  still to run; the backend uses it to choose how many to queue at a
+  time. `ssa-function-loop-function` gives the function that a loop
+  runs, whose specializations hold its plans.
+
+### Location errors
+
+A call checks every binding before it runs or queues anything, and
+reports all the problems it finds in one condition. The condition has
+the kinds `exn` and `device-array`. `device-array-error-kind` gives the
+kind of the first problem, `device-array-error-function` the name of the
+function, and `device-array-error-problems` the list of problems. Each
+problem has an argument (`problem-argument`), a kind (`problem-kind`),
+what was expected and found (`problem-expected`, `problem-found`), and
+the history of the value (`problem-history`); `problem-text` gives it as
+a phrase.
+
+```scheme
+(import (chicken condition)
+        array-morphisms-core array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+(define step
+  (make-ssa-function
+   (lambda (args) `((s . ,(var+ (cdr (assq 's args)) (cdr (assq 'u args))))))
+   donate: '((s . s)) name: 'step))
+
+(define dev (host-device))
+(define (put xs label) (device-put (morph-from-list xs '(2) 'f64) dev label: label))
+(define s0 (put '(0.0 0.0) "s0"))
+(define u (put '(1.0 2.0) "u"))
+
+(ssa-function-call step `((s . ,s0) (u . ,u)))   ; consumes s0
+(device-array-free! u)
+
+;; What a call would do with each argument, without running it.
+(for-each (lambda (entry)
+            (print (cdr (assq 'argument entry)) " "
+                   (cdr (assq 'action entry)) ": "
+                   (cdr (assq 'reason entry))))
+          (ssa-function-check-bindings step `((s . ,s0) (u . ,u))))
+;; s rejected: s was consumed by step call 1 (donated to argument s)
+;; u rejected: u was freed (put on the device with label "u")
+
+;; The call reports every problem in one condition.
+(handle-exceptions e
+    (begin
+      (print (device-array-error-kind e))       ; => consumed
+      (print (device-array-error-function e))   ; => step
+      (print (get-condition-property e 'exn 'message))
+      (for-each (lambda (p)
+                  (print (problem-argument p) " " (problem-kind p) ": " (problem-history p)))
+                (device-array-error-problems e)))
+  (ssa-function-call step `((s . ,s0) (u . ,u))))
+;; step: 2 arguments cannot be used: s was consumed by step call 1
+;; (donated to argument s); u was freed (put on the device with label "u").
+;; s consumed: put on the device with label "s0"
+;; u freed: put on the device with label "u"
+```
+
+The kinds of problems:
+
+| Kind | Meaning |
+|---|---|
+| `consumed` | the device array was donated to an earlier call |
+| `freed` | the device array was freed |
+| `failed-input` | the device array was written by a call that failed |
+| `wrong-device` | the arguments are on several devices, but a call runs on one |
+| `no-backend` | the arguments are on a device that no registered backend runs this function on, or the backend did not take the function's plan |
+| `loop` | `ssa-function-loop` was called without what a loop needs (donated outputs, `until:` or `steps:`, an `until` output that is donated) |
+| `loop-limit` | a loop reached `max-steps:` |
+
+A backend may add kinds of its own; the GPU backend adds `lent-input`
+(see its README). Messages name the function, its arguments and the
+history of each value in the words the program used, such as labels and
+call numbers; they never contain internal ids or printed objects.
+
+`ssa-function-check-bindings` gives, without running, one association
+list per argument: `argument`, `value` (`host-array` or
+`device-array`), `device`, `history` (or `#f` for a host array) and
+`action`. The action is `bound` (used where it is), `uploaded` (a host
+array copied to the call's device), `consumed` (a device array donated
+to the call) or `rejected`, with a `reason`. `ssa-function-calls` gives
+the number of calls of a function so far, the number that histories
+use.
+
+### Keeping the host and the device in step
+
+A device array holds its own copy of a value. These rules say when a
+change made on one side is seen on the other:
+
+- **`device-put` copies.** Changing the host array afterwards does not
+  change the device array.
+- **Arrays from the closure.** An array that the build procedure takes
+  from its own closure, rather than from its arguments, is a constant of
+  the program. The host reads it in place on every call, so a change
+  made to it in place is seen by the next call. A device copies it on the
+  first call and reads that copy until another array takes its place.
+  The GPU backend checks, on each call, the closure arrays of at most
+  4096 bytes against the copy it made; one changed in place is copied
+  again, with a warning once per plan. A change made in place to a larger closure
+  array is not seen on the device. Pass an array that changes between
+  calls as an argument.
+- **Host arrays and calls in flight.** On the host, every call finishes
+  before it returns, so a host array bound to a call can be changed at
+  once. On another device, the backend says when a call has finished
+  reading its host-array arguments. The GPU backend copies an ordinary
+  host array before the call returns; a pinned vector must stay
+  unchanged until the call's completion is ready.
+- **Host outputs are reused.** A host array that a call returns lives in
+  the specialization's buffers and is overwritten by its next call.
+  Device arrays and array futures are not.
+- **Tracing on the arguments.** A function made with
+  `trace-with-arguments?: #t` builds its expression on the first call's
+  argument arrays. A device array on another device has no contents on
+  the host to trace on, so a call that compiles a new specialization of
+  such a function refuses one, with a message that names the arguments. Bind the host arrays for
+  the first call of each argument shape, and device arrays from then
+  on. Device arrays on the host device are traced on their contents.
+
+```scheme
+(import srfi-4
+        array-morphisms-core array-morphisms-grad
+        array-morphisms-function array-morphisms-device-array)
+
+(define dev (host-device))
+
+(define data (f64vector 1.0 2.0))
+(define x (device-put (make-morphism data #(2) 'f64) dev))
+(f64vector-set! data 0 10.0)
+(morph->list (device-get x))              ; => (1.0 2.0): device-put copied
+
+;; scale is taken from the closure, not from the arguments.
+(define scale-data (f64vector 2.0 2.0))
+(define scale (make-morphism scale-data #(2) 'f64))
+(define f
+  (make-ssa-function
+   (lambda (args) `((y . ,(var* (cdr (assq 'x args)) (make-var scale #f)))))
+   name: 'f))
+(define (y-of x)
+  (let-values (((outs grads) (ssa-function-call f `((x . ,x)))))
+    (morph->list (cdr (assq 'y outs)))))
+(y-of x)                                  ; => (2.0 4.0)
+(f64vector-set! scale-data 0 3.0)         ; changed in place
+(y-of x)                                  ; the host reads it in place: => (3.0 4.0)
+
+;; A function traced on its arguments takes device arrays of the host.
+(define g
+  (make-ssa-function
+   (lambda (args) `((y . ,(var+ (cdr (assq 'x args)) (cdr (assq 'x args))))))
+   trace-with-arguments?: #t name: 'g))
+(let-values (((outs grads) (ssa-function-call g `((x . ,x)))))
+  (morph->list (cdr (assq 'y outs))))     ; => (2.0 4.0)
+```
+
+### For backend authors
+
+A device is a Yasos object. A backend makes its own device objects and
+implements on them `device?`, `device-name` (and, for messages,
+`device-label`, which defaults to the name) and six operations on
+storage, the device's own representation of an array's elements:
+`device-storage-upload`, `device-storage-zeros`,
+`device-storage-download`, `device-storage-download-async`,
+`device-storage-copy` and `device-storage-release!`. The stand-in device
+in `tests/test-device-array.scm` is a short, complete example.
+
+A device backend (`make-device-backend` in `array-morphisms-segop`) that
+takes device arrays names its device with `device:` and sets
+`residency?: #t`. Its `execute` then receives a third argument, a call
+request, which lists the device arrays bound, the outputs to keep and
+fetch, the donations and, for a loop, a device loop; the record
+definitions in `segop.scm` describe each field. The backend returns kept
+outputs as device arrays made with `make-device-array`, fetched ones as
+futures made with `make-array-future`, and sets the request's completion
+when the call has not finished.
+
+- **`current-device-backend`** is the parameter that holds the backend
+  that runs the replay plans compiled from now on, or `#f` for the host.
+  `register-device-backend!` sets it, and `parameterize` sets it for a
+  part of a program only. A call runs on a device only when this backend
+  takes device arrays and runs on that device; otherwise device arrays of
+  that device are a `no-backend` problem.
+- **`device-array-written-by!`** records that work queued outside a
+  compiled call, such as an optimizer's update, writes a live device
+  array in place. Reading the array then waits for that work.
+
+```scheme
+(import array-morphisms-core array-morphisms-device-array
+        (only array-morphisms-segop current-device-backend))
+
+(current-device-backend)        ; => #f: calls run on the host
+
+;; A completion for work that updates a device array in place.  Here
+;; the work is a flag that waiting sets.
+(define finished #f)
+(define update
+  (make-completion "an optimizer step" (host-device)
+                   (lambda () finished)                  ; ready?, without waiting
+                   (lambda () (set! finished #t))))      ; waits for the work
+(define p (device-put (morph-from-list '(1.0 2.0) '(2) 'f64) (host-device) label: "params"))
+(device-array-written-by! p update)
+(ready? p)                      ; => #f
+(morph->list (device-get p))    ; waits for the update first; => (1.0 2.0)
+(ready? p)                      ; => #t
+```
 
 ## Segmented Operations
 
@@ -1081,6 +1607,7 @@ host loops.
 - Optional companion eggs:
   - `array-morphisms-blas`: system-BLAS backend (needs a BLAS library)
   - `array-morphisms-crunch`: crunch-compiled BLAS, convolution and element-wise kernels (needs the `crunch` egg)
+  - `array-morphisms-gpu`: OpenCL and CUDA devices and the device backend that runs compiled functions on them
 
 ## API Reference
 
@@ -1104,6 +1631,7 @@ Key modules:
 - `array-morphisms-grad-check` - Numerical gradient checking
 - `array-morphisms-ssa` - SSA compilation of training graphs, VJP and replay
 - `array-morphisms-function` - Compiled functions with named arguments, outputs and gradients
+- `array-morphisms-device-array` - Devices, device arrays, array futures, completions and location errors
 
 ## License
 
