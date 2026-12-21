@@ -303,7 +303,7 @@
         (typed-vector-set! v dtype i zero))
       (make-morphism v shape dtype)))
 
-  ;; A zero array that holds no values and is never written: its memory
+  ;; A zero array that holds no values and is not written: its memory
   ;; is committed only if something writes it.
   (define (stand-in-array shape dtype)
     (make-morphism (allocate-uncommitted-typed-vector dtype (shape-size (list->vector shape)))
@@ -809,7 +809,9 @@
                (outputs
                 (map (lambda (o)
                        (let* ((m0 (vector-ref results (cdr o)))
-                              (m (or (bound-output m0) m0))
+                              ;; A device array the backend returned is
+                              ;; not a placeholder.
+                              (m (if (device-array? m0) m0 (or (bound-output m0) m0)))
                               (name (car o)))
                          (cons name
                                (cond ((kept? name) (as-kept m (list 'output fname name n)))
