@@ -199,6 +199,7 @@
    ;; Vector allocation
    allocate-typed-vector
    allocate-nongc-typed-vector
+   allocate-uncommitted-typed-vector
    
    ;; Vector access
    typed-vector-ref
@@ -258,6 +259,7 @@
    )
 
   (import scheme (scheme base) (chicken base) srfi-4 datatype srfi-1 srfi-69)
+  (import (chicken foreign) (only (chicken gc) set-finalizer!))
 
   (define (typed-vector? x)
     (or (f32vector? x)
@@ -772,8 +774,7 @@
   "Allocate a typed vector of the given size and dtype whose elements
    live outside the garbage-collected heap.  The collector neither copies
    nor counts them, and frees them when the vector becomes garbage.  Used
-   for the buffers of morphism contexts, which are large and long-lived
-   (the buffer pool) or large and short-lived (the trace run)."
+   for the buffers of a computing trace, which are large and short-lived."
   (case dtype
     ((f32) (make-f32vector size 0.0 #t #t))
     ((f64) (make-f64vector size 0.0 #t #t))
@@ -782,6 +783,44 @@
     ((u32) (make-u32vector size 0 #t #t))
     ((u64) (make-u64vector size 0 #t #t))
     (else (error "Unsupported dtype" dtype))))
+
+(define %uncommitted-bytevector
+  ;; A bytevector of the given size, zero-filled by calloc outside the
+  ;; garbage-collected heap, or #f when the memory is not available.
+  (foreign-lambda* scheme-object ((size_t bytes))
+    "if (bytes > C_HEADER_SIZE_MASK) C_return(C_SCHEME_FALSE);"
+    "C_word *buf = (C_word *)calloc(1, bytes + sizeof(C_header));"
+    "if (buf == NULL) C_return(C_SCHEME_FALSE);"
+    "C_block_header_init(buf, C_make_header(C_BYTEVECTOR_TYPE, bytes));"
+    "C_return(buf);"))
+
+(define %free-number-vector
+  (foreign-lambda* void ((scheme-object v))
+    "C_free((void *)C_block_item(v, 1));"))
+
+(define (allocate-uncommitted-typed-vector dtype size)
+  "Allocate a zero-filled typed vector of the given size and dtype outside
+   the garbage-collected heap, freed when the vector becomes garbage.  The
+   memory comes from calloc, so a large vector is mapped from pages the
+   operating system provides as zeros and commits only when they are
+   written: a vector that is read or never touched costs no memory.  Used
+   for stand-in arrays that hold no values, such as the buffers of a trace
+   that records allocations without computing."
+  (let* ((width (case dtype
+                  ((f32 s32 u32) 4)
+                  ((f64 s64 u64) 8)
+                  (else (error "Unsupported dtype" dtype))))
+         (bytes (* width size))
+         (bv (or (%uncommitted-bytevector bytes)
+                 (error 'allocate-uncommitted-typed-vector "not enough memory" dtype size)))
+         (v (##sys#make-structure
+             (case dtype
+               ((f32) 'f32vector) ((f64) 'f64vector)
+               ((s32) 's32vector) ((s64) 's64vector)
+               ((u32) 'u32vector) (else 'u64vector))
+             bv)))
+    (set-finalizer! v %free-number-vector)
+    v))
 
 (define (typed-vector-ref vec dtype idx)
   "Get element from typed vector"

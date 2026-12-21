@@ -14,11 +14,13 @@
 ;;;
 ;;; The buffers of the trace run (one per allocation) and of the pool
 ;;; are allocated outside the garbage-collected heap
-;;; (allocate-nongc-typed-vector).  The trace run of a large program
-;;; allocates far more than its pool; in the heap, it would grow the heap
-;;; for good, and the copying collector would keep a second space of the
-;;; same size.  Outside it, the trace buffers are freed once they become
-;;; garbage.
+;;; (allocate-nongc-typed-vector, allocate-uncommitted-typed-vector).  The
+;;; trace run of a large program allocates far more than its pool; in the
+;;; heap, it would grow the heap for good, and the copying collector would
+;;; keep a second space of the same size.  Outside it, the trace buffers
+;;; are freed once they become garbage.  A dry trace (context-dry-set!)
+;;; records the same allocations without computing, in buffers it never
+;;; writes.
 
 (module array-morphisms-context
 
@@ -30,6 +32,8 @@
 
    ;; Inspection
    context-mode
+   context-dry?
+   context-dry-set!
    context-stats
    context-counter
    print-context-plan
@@ -96,17 +100,19 @@
   ;;   allocs  - list (grows during trace, cons-prepended), then vector after finalize
   ;;   pool    - #f during trace, buffer-pool after finalize
   ;;   counter - integer; incremented once per non-zero-copy allocation
+  ;;   dry     - #t when the trace records allocations without computing
   ;;
   ;; Use define-record-type to give the raw constructor a private name,
   ;; allowing the public make-morphism-context to be a 0-arg wrapper.
   (define-record-type morphism-context
-    (%make-morphism-context id mode allocs pool counter)
+    (%make-morphism-context id mode allocs pool counter dry)
     morphism-context?
     (id      morphism-context-id)
     (mode    morphism-context-mode    morphism-context-mode-set!)
     (allocs  morphism-context-allocs  morphism-context-allocs-set!)
     (pool    morphism-context-pool    morphism-context-pool-set!)
-    (counter morphism-context-counter morphism-context-counter-set!))
+    (counter morphism-context-counter morphism-context-counter-set!)
+    (dry     morphism-context-dry     morphism-context-dry-set!))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Context Creation
@@ -114,13 +120,13 @@
 
   (define (make-morphism-context)
     "Create a fresh trace-mode execution context."
-    (%make-morphism-context (gensym 'ctx) 'trace '() #f 0))
+    (%make-morphism-context (gensym 'ctx) 'trace '() #f 0 #f))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Dispatch Vector Construction
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-  ;; Builds the opaque #(mode next-id! record! get-buf!) vector stored
+  ;; Builds the opaque #(mode next-id! record! get-buf! dry?) vector stored
   ;; in current-morphism-context.  Called fresh on each realize/ctx
   ;; invocation so that the mode symbol is always current.
   (define (make-context-vector ctx)
@@ -147,7 +153,10 @@
      ;; slot 3: get-buf! - retrieve workspace buffer from pool
      (lambda (alloc-id dtype size)
        (get-workspace-buffer (morphism-context-pool ctx)
-                             alloc-id dtype size))))
+                             alloc-id dtype size))
+
+     ;; slot 4: dry? - #t in a trace that records without computing
+     (and (eq? (morphism-context-mode ctx) 'trace) (morphism-context-dry ctx))))
 
   ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
   ;;; Public API
@@ -194,6 +203,22 @@
   (define (context-mode ctx)
     "Return the current mode: 'trace or 'replay."
     (morphism-context-mode ctx))
+
+  (define (context-dry? ctx)
+    "True when the trace of ctx is dry: see context-dry-set!."
+    (morphism-context-dry ctx))
+
+  (define (context-dry-set! ctx dry?)
+    "Make the trace of ctx dry (dry? true) or computing.  A dry trace
+    records the same allocations, in the same order, as a computing one,
+    so that it gives the same buffer pool and replay plan, but computes
+    nothing: its buffers are zero vectors that are never written
+    (allocate-uncommitted-typed-vector), so they cost no memory, and the
+    arrays it returns hold zeros.  Use it when the trace's values are not
+    needed.  The context must be in trace mode."
+    (unless (eq? (morphism-context-mode ctx) 'trace)
+      (error "context-dry-set!: context is not in trace mode"))
+    (morphism-context-dry-set! ctx (and dry? #t)))
 
   (define (context-stats ctx)
     "Return an alist of statistics about the context."
@@ -250,21 +275,24 @@
     its buffer: a fresh one in trace mode, the pool's in replay mode.  In
     trace mode each allocation is recorded as reading the inputs and the
     earlier outputs, so that no output shares a buffer with an input or
-    with another output.  (run! bufs) then fills the buffers; the result
-    is the list of row-major concrete arrays."
+    with another output.  (run! bufs) then fills the buffers, except in a
+    dry trace; the result is the list of row-major concrete arrays."
     (let* ((mode      (morphism-context-mode ctx))
+           (dry?      (and (eq? mode 'trace) (morphism-context-dry ctx)))
            (input-ids (map get-allocation-id inputs)))
       (let loop ((outs outs) (prev-ids '()) (arrs '()) (bufs '()))
         (if (null? outs)
             (let ((bufs (reverse bufs)))
-              (run! bufs)
+              (unless dry? (run! bufs))
               (reverse arrs))
             (let* ((shape (caar outs))
                    (dtype (cdar outs))
                    (size  (shape-size shape))
                    (id    (morphism-context-counter ctx))
                    (buf   (case mode
-                            ((trace)  (allocate-nongc-typed-vector dtype size))
+                            ((trace)  (if dry?
+                                          (allocate-uncommitted-typed-vector dtype size)
+                                          (allocate-nongc-typed-vector dtype size)))
                             ((replay) (get-workspace-buffer (morphism-context-pool ctx)
                                                             id dtype size))
                             (else (error "realize-segop/ctx: unknown mode" mode)))))
@@ -502,12 +530,14 @@
                     (vector-set! dtypes-vec bid dtype)))
                 (allocator-state-buf-info st))
 
-      ;; Allocate physical typed vectors
+      ;; Allocate physical typed vectors.  Their memory is committed when
+      ;; a replay on the host first writes them, so a pool whose plan runs
+      ;; on another device costs no host memory.
       (do ((i 0 (+ i 1)))
           ((= i num-bufs))
         (vector-set! buffers-vec i
-                     (allocate-nongc-typed-vector (vector-ref dtypes-vec i)
-                                                  (vector-ref sizes-vec  i))))
+                     (allocate-uncommitted-typed-vector (vector-ref dtypes-vec i)
+                                                        (vector-ref sizes-vec  i))))
 
       (make-buffer-pool buffers-vec dtypes-vec assignment sizes-vec)))
 

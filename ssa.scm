@@ -388,6 +388,11 @@
 
 ;; Views: their values share the buffer of their source, in a layout that
 ;; is in general not flat.
+;; The largest number of elements of a constant of ones that the gradient
+;; of a reduction over several axes uses in one broadcast; above it, the
+;; gradient broadcasts one reduced axis at a time.
+(define broadcast-ones-limit 4096)
+
 (define fusion-view-ops '(transpose reshape broadcast-expand slice))
 
 ;; The candidates entry of ssa-fusion-pass-stats for bindings bs.
@@ -1719,6 +1724,8 @@
   (let* (;; Build shape/dtype lookup from forward bindings (single env-builder)
          (fwd-bindings  (ssa-program-bindings fwd-prog))
          (binding-sd-eb (make-env-builder)) ; sym -> (shape . dtype)
+         ;; (shape . dtype) -> the ssa-value of a shared constant of ones
+         (ones-consts   (make-hash-table equal?))
          ;; Accumulate backward bindings newest-first; reverse at end
          (bwd-bindings-stack (make-stack))
          ;; Adjoint table: bid-symbol -> ssa-value (the accumulated dL/d(bid))
@@ -1905,34 +1912,58 @@
             ((= i new-len) result)
           (vector-set! result i (vector-ref v (+ i n))))))
 
-    ;; emit-broadcast-grad! -- broadcast reduced gradient back to src-shape
-    ;; src-shape: original input shape; reduced-axes: axes that were reduced
-    ;; keepdims?: whether the reduction kept dimensions
+    ;; emit-broadcast-grad! -- broadcast the gradient g-val of a reduction
+    ;; over reduced-axes back to src-shape, the shape of the reduced input.
+    ;; keepdims? says whether g-val still has extent 1 at the reduced axes.
+    ;; The broadcast is a multiplication by a constant of ones whose extent
+    ;; is the source extent at the reduced axes and 1 elsewhere, so both
+    ;; operands broadcast and the constant stays small.  When the reduced
+    ;; extents together exceed broadcast-ones-limit elements, each reduced
+    ;; axis gets its own multiplication, so the constants hold the sum of
+    ;; the extents rather than their product.  Equal constants are shared
+    ;; within the program.  Multiplying by 1 is exact, so the result
+    ;; equals the gradient read through a broadcast.
     (define (emit-broadcast-grad! g-val g-shape src-shape reduced-axes keepdims? dtype)
       (let* ((in-rank (vector-length src-shape))
-             ;; Compute keepdims shape (insert 1s at reduced positions)
+             (axes    (delete-duplicates reduced-axes))
              (kd-shape (list->vector
                         (map (lambda (i)
-                               (if (member i reduced-axes) 1
-                                   (vector-ref src-shape i)))
+                               (if (memv i axes) 1 (vector-ref src-shape i)))
                              (iota in-rank))))
-             ;; Reshape g to keepdims shape if needed
              (g-kd (if keepdims?
                        g-val
                        (emit! 'reshape (list g-val) kd-shape dtype '())))
-             ;; Emit ones-like constant for src-shape
-             (ones-data (allocate-typed-vector dtype (shape-size src-shape)))
-             (_ (let loop ((i 0) (n (shape-size src-shape)))
-                  (when (< i n)
-                    (typed-vector-set! ones-data dtype i 1.0)
-                    (loop (+ i 1) n))))
-             (ones-const (make-morphism ones-data (vector->list src-shape) dtype))
-             (ones-cid   (gensym 'cid-))
-             (_ (hash-table-set! (ssa-program-constants fwd-prog) ones-cid ones-const))
-             (_ (env-builder-extend! binding-sd-eb ones-cid (cons src-shape dtype)))
-             (ones-val (const-ref ones-cid)))
-        ;; morph* broadcasts: g-kd * ones -> src-shape
-        (emit! 'mul (list g-kd ones-val) src-shape dtype `((combiner . ,*)))))
+             (reduced-size (apply * (map (lambda (a) (vector-ref src-shape a)) axes)))
+             (groups (if (<= reduced-size broadcast-ones-limit)
+                         (list axes)
+                         (map list axes))))
+        (let loop ((groups groups) (val g-kd) (shape kd-shape))
+          (if (null? groups)
+              val
+              (let* ((group      (car groups))
+                     (ones-shape (list->vector
+                                  (map (lambda (i)
+                                         (if (memv i group) (vector-ref src-shape i) 1))
+                                       (iota in-rank))))
+                     (out-shape  (list->vector
+                                  (map (lambda (i)
+                                         (if (memv i group)
+                                             (vector-ref src-shape i)
+                                             (vector-ref shape i)))
+                                       (iota in-rank)))))
+                (loop (cdr groups)
+                      (emit! 'mul (list val (emit-ones-const! ones-shape dtype))
+                             out-shape dtype `((combiner . ,*)))
+                      out-shape))))))
+
+    ;; emit-ones-const! -- a constant of ones of the given shape and dtype,
+    ;; shared by every use with the same shape and dtype.
+    (define (emit-ones-const! shape dtype)
+      (let ((key (cons shape dtype)))
+        (or (hash-table-ref/default ones-consts key #f)
+            (let ((v (emit-const! 1.0 shape dtype)))
+              (hash-table-set! ones-consts key v)
+              v))))
 
     ;; emit-scalar-const! -- emit a scalar constant of given value
     (define (emit-scalar-const! value dtype)
@@ -3568,6 +3599,10 @@
    row-major copy; the next replay call of the program overwrites them, so
    a caller that keeps an output across calls copies it first.
 
+   In a dry trace (see context-dry-set!) the trace run records the same
+   allocations and trace-info but computes nothing, and the outputs it
+   returns hold zeros.
+
    A program to which the fusion policy has not been applied yet (a
    forward program from morphism-to-ssa) is fused at its first trace,
    under the policy and the backends in effect then; its bindings are
@@ -3638,9 +3673,15 @@
                           (when (and trace-mode? (concrete-array? result)
                                      (>= (concrete-alloc-id result) 0))
                             (context-pin-output! ctx (concrete-alloc-id result)))
-                          (if (concrete-row-major? result)
-                              result
-                              (copy-concrete-array result)))
+                          (cond ((concrete-row-major? result) result)
+                                ;; A dry trace computes no values to copy.
+                                ((and trace-mode? (context-dry? ctx))
+                                 (let ((shape (get-morphism-shape result))
+                                       (dtype (get-morphism-dtype result)))
+                                   (concrete-array (allocate-uncommitted-typed-vector
+                                                    dtype (shape-size shape))
+                                                   shape (compute-strides shape) 0 dtype -1 -1)))
+                                (else (copy-concrete-array result))))
                         result)))
               (hash-table-set! values (ssa-binding-name b) stored)
               ;; Record per-binding (concrete-array . is-pool?) for replay-plan compilation

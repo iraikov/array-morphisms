@@ -93,6 +93,16 @@
 ;;; device-array.scm) that names each argument and its value's history.
 ;;; ssa-function-check-bindings reports the same without running.
 ;;;
+;;; Dry traces.  The first call of a specialization that runs on another
+;;; device traces on the host, on placeholders, only to record the buffer
+;;; plan; its values are thrown away.  That trace is dry: it records the
+;;; same allocations and replay plan as a computing trace but computes
+;;; nothing and commits no memory for its buffers (see context-dry-set!).
+;;; The parameter dry-trace controls this: #t (the default) for the calls
+;;; on another device, #f never (the environment variable AM_DRY_TRACE=0
+;;; sets this default), and always for every first call, a host call then
+;;; replaying the plan to compute its results.
+;;;
 ;;; Contexts.  By default each specialization owns a morphism context.  A
 ;;; function made with context: CTX runs in CTX instead, and so has one
 ;;; specialization only: a call with other argument shapes is an error.
@@ -117,6 +127,7 @@
    ssa-function-trace-with-arguments?
    ssa-function-call
    ssa-function-call/async
+   ssa-function-prepare!
    ssa-function-loop
    ssa-function-loop-function
    ssa-function-check-bindings
@@ -124,18 +135,24 @@
    ssa-function-specializations
    ssa-function-specialization
    ssa-function-stats
-   ssa-function-forget!)
+   ssa-function-forget!
+   ssa-function-plan-summary
+   dry-trace)
 
   (import scheme
           (chicken base)
           (chicken format)
           (only (chicken string) string-intersperse)
+          (only (chicken process-context) get-environment-variable)
           (only (scheme time) current-jiffy jiffies-per-second)
           (only srfi-1 filter filter-map find any every delete iota take
                 list-index delete-duplicates remove)
           (only srfi-69 make-hash-table hash-table-ref/default hash-table-set!)
-          (only srfi-4 s64vector)
-          (only (scheme base) exact-integer?)
+          (only srfi-4 s64vector f32vector? f64vector? s32vector? s64vector? u32vector? u64vector?
+                f32vector-length f64vector-length s32vector-length s64vector-length
+                u32vector-length u64vector-length f32vector-ref f64vector-ref s32vector-ref
+                s64vector-ref u32vector-ref u64vector-ref)
+          (only (scheme base) exact-integer? make-parameter)
           datatype
           array-morphisms-core
           array-morphisms-context
@@ -186,7 +203,7 @@
   ;;   observed   the observed outputs this specialization computes
   (define-record-type ssa-specialization
     (%make-specialization key wrt-names program ctx arg-cids seed-cids outputs grads staging
-                          calls build-ms trace-ms first-replay-ms observed)
+                          calls build-ms trace-ms first-replay-ms observed trace)
     ssa-specialization?
     (key spec-key)
     (wrt-names spec-wrt-names)
@@ -201,7 +218,8 @@
     (build-ms spec-build-ms)
     (trace-ms spec-trace-ms spec-trace-ms-set!)
     (first-replay-ms spec-first-replay-ms spec-first-replay-ms-set!)
-    (observed spec-observed))
+    (observed spec-observed)
+    (trace spec-trace spec-trace-set!))
 
   ;;; ================================================================
   ;;; Construction
@@ -285,6 +303,19 @@
         (typed-vector-set! v dtype i zero))
       (make-morphism v shape dtype)))
 
+  ;; A zero array that holds no values and is never written: its memory
+  ;; is committed only if something writes it.
+  (define (stand-in-array shape dtype)
+    (make-morphism (allocate-uncommitted-typed-vector dtype (shape-size (list->vector shape)))
+                   shape dtype))
+
+  (define dry-trace
+    (make-parameter (not (equal? (get-environment-variable "AM_DRY_TRACE") "0"))
+                    (lambda (v)
+                      (unless (memq v '(#t #f always))
+                        (error 'dry-trace "the value must be #t, #f or always" v))
+                      v)))
+
   (define (binding-key bindings)
     (sort-by-name
      (map (lambda (b)
@@ -357,7 +388,7 @@
                             (not (memv id seen)))))
             (loop (cdr key)
                   (if use? (cons id seen) seen)
-                  (cons (cons (car k) (if use? m (zero-array (cadr k) (caddr k)))) acc))))))
+                  (cons (cons (car k) (if use? m (stand-in-array (cadr k) (caddr k)))) acc))))))
 
   (define (compile-specialization f key wrt-names bindings observed)
     (let ((ctx (ssa-function-context f)))
@@ -416,7 +447,7 @@
                                (let* ((m (var-value (cdr (assq c outs))))
                                       (cid (gensym 'cot-)))
                                  (hash-table-set! (ssa-program-constants fwd) cid
-                                                  (zero-array (shape-list m) (morph-dtype m)))
+                                                  (stand-in-array (shape-list m) (morph-dtype m)))
                                  (cons c cid)))
                              cots))
                        (seeds (map (lambda (s)
@@ -447,7 +478,7 @@
         (%make-specialization key wrt-names program
                               (or (ssa-function-context f) (make-morphism-context))
                               arg-cids seed-cids outputs grads (make-hash-table) 0
-                              (- (now-ms) t0) #f #f observed))))
+                              (- (now-ms) t0) #f #f observed #f))))
 
   (define (check-declared-names f out-names arg-names)
     ;; The outputs and arguments named by donate: and observe: exist.
@@ -642,7 +673,7 @@
     ;; host traces a call that runs on another device.
     (let ((k (cons 'placeholder name)))
       (or (hash-table-ref/default (spec-staging spec) k #f)
-          (let ((z (zero-array shape dtype)))
+          (let ((z (stand-in-array shape dtype)))
             (hash-table-set! (spec-staging spec) k z)
             z))))
 
@@ -830,8 +861,14 @@
     ;; call request, the call runs on the request's device.  When device
     ;; arrays of that device are bound (DEVICE-ARGS?), a first call traces on
     ;; the host with placeholders and then runs as the first replay, so that
-    ;; the device sees the real call.
-    (let ((once (lambda ()
+    ;; the device sees the real call.  A first call whose trace is dry (see
+    ;; dry-trace) also runs as the first replay, its trace giving no values.
+    (let* ((dry? (and (eq? (context-mode ctx) 'trace)
+                      (case (dry-trace)
+                        ((always) #t)
+                        ((#t) device-args?)
+                        (else #f))))
+           (once (lambda ()
                   (let* ((mode (context-mode ctx))
                          (t0 (now-ms))
                          (results (list->vector
@@ -847,8 +884,13 @@
                     (cond ((not (spec-trace-ms spec)) (spec-trace-ms-set! spec dt))
                           ((not (spec-first-replay-ms spec)) (spec-first-replay-ms-set! spec dt)))
                     (values results mode)))))
+      (when (eq? (context-mode ctx) 'trace)
+        (context-dry-set! ctx dry?)
+        (spec-trace-set! spec (if dry? 'dry 'computing)))
       (let-values (((results mode) (once)))
-        (let-values (((results mode) (if (and device-args? (not (eq? mode 'replay))) (once) (values results mode))))
+        (let-values (((results mode) (if (and (or device-args? dry?) (not (eq? mode 'replay)))
+                                         (once)
+                                         (values results mode))))
           (when device-args?
             (let ((dp (ssa-program-device-plan program)))
               (unless (and dp (device-backend-residency? (car dp)))
@@ -1180,6 +1222,40 @@
   ;;; Inspection
   ;;; ================================================================
 
+  (define (ssa-function-prepare! f bindings #!key (observe '()))
+    "Compiles the specialization of F that a call with BINDINGS would use,
+     if F has none yet, and traces it without running the call, so that
+     the next call with these argument names, shapes and dtypes replays.
+     The trace runs on placeholders and is dry unless dry-trace is #f.
+     Use it to compile the specializations a run will need before timing
+     it, or to measure the cost of a trace.  OBSERVE is as for
+     ssa-function-call.  Returns the specialization's statistics, as one
+     entry of ssa-function-stats."
+    (check-call f bindings)
+    (check-names 'ssa-function-prepare! "observed output" observe (ssa-function-observe f))
+    (let* ((key (binding-key bindings))
+           (wrt-names (filter (ssa-function-wrt f) (map car key)))
+           (observed (filter (lambda (o) (memq o observe)) (ssa-function-observe f)))
+           (spec (find-specialization! f key wrt-names bindings observed))
+           (ctx (spec-ctx spec)))
+      (when (eq? (context-mode ctx) 'trace)
+        (let ((program (spec-program spec))
+              (dry? (and (dry-trace) #t))
+              (t0 (now-ms)))
+          (for-each (lambda (k)
+                      (let ((cid (cdr (assq (car k) (spec-arg-cids spec)))))
+                        (when cid
+                          (hash-table-set! (ssa-program-constants program) cid
+                                           (placeholder spec (car k) (cadr k) (caddr k))))))
+                    key)
+          (context-dry-set! ctx dry?)
+          (spec-trace-set! spec (if dry? 'dry 'computing))
+          (ssa-realize/ctx ctx program)
+          (finalize-context! ctx)
+          (reset-context! ctx)
+          (spec-trace-ms-set! spec (- (now-ms) t0))))
+      (spec-stats spec)))
+
   (define (ssa-function-specializations f)
     "The argument signatures of F's specializations, most recently used
      first: for each, a list of (name shape dtype)."
@@ -1199,7 +1275,9 @@
        (gradients (name . g) ...), for each differentiated argument, the
           index of its gradient in the program's outputs, or the zero
           array returned for an argument that no gradient reaches;
-       (scalar-output . name), the output seeded with 1, or #f."
+       (scalar-output . name), the output seeded with 1, or #f;
+       (context . ctx), the specialization's morphism context;
+       (trace . t), dry, computing or #f, as in ssa-function-stats."
     (let* ((key (binding-key bindings))
            (wrt-names (filter (ssa-function-wrt f) (map car key)))
            (s (find (lambda (s) (and (equal? (spec-key s) key)
@@ -1210,7 +1288,9 @@
              (arguments . ,(spec-arg-cids s))
              (outputs . ,(spec-outputs s))
              (gradients . ,(spec-grads s))
-             (scalar-output . ,(and (pair? wrt-names) (ssa-function-scalar-output f)))))))
+             (scalar-output . ,(and (pair? wrt-names) (ssa-function-scalar-output f)))
+             (context . ,(spec-ctx s))
+             (trace . ,(spec-trace s))))))
 
   (define (ssa-function-stats f)
     "One association list per specialization of F, most recently used
@@ -1221,8 +1301,13 @@
      arguments the program does not read), memory (the context-stats
      of the specialization's morphism context, once it has been called
      twice: bytes, the size of its buffer pool, and allocated-bytes, the
-     memory its first call allocated, one buffer per value)."
-    (map (lambda (s)
+     memory its first call allocated, one buffer per value), and trace:
+     dry when the first call's trace computed nothing (see dry-trace),
+     computing when it did, #f before the first call."
+    (map spec-stats (ssa-function-specs f)))
+
+  (define (spec-stats s)
+    (let ()
            `((key . ,(spec-key s))
              (wrt . ,(spec-wrt-names s))
              (unused . ,(filter-map (lambda (a) (and (not (cdr a)) (car a))) (spec-arg-cids s)))
@@ -1230,10 +1315,95 @@
              (build-ms . ,(spec-build-ms s))
              (trace-ms . ,(spec-trace-ms s))
              (first-replay-ms . ,(spec-first-replay-ms s))
+             (trace . ,(spec-trace s))
              (plan . ,(and (ssa-program-replay-plan (spec-program s))
                            (replay-plan-stats (spec-program s))))
-             (memory . ,(context-stats (spec-ctx s)))))
-         (ssa-function-specs f)))
+             (memory . ,(context-stats (spec-ctx s))))))
+
+  ;; A structural description of x: procedures become proc, numeric
+  ;; vectors of more than 256 elements their dtype and length, records
+  ;; their type and fields, and generated names (symbols that end in two
+  ;; digits, other than dtypes) and the negative allocation ids of arrays
+  ;; made outside a context their order of first appearance.
+  (define (structure-description x)
+    (let ((names (make-hash-table equal?)) (n 0) (path (make-hash-table eq?)))
+      (define (name s)
+        (or (hash-table-ref/default names s #f)
+            (begin (set! n (+ n 1))
+                   (hash-table-set! names s (list 'name n))
+                   (list 'name n))))
+      (define (generated? s)
+        (let* ((str (symbol->string s)) (k (string-length str)))
+          (and (> k 3)
+               (not (memq s '(f32 f64 s32 s64 u32 u64)))
+               (char-numeric? (string-ref str (- k 1)))
+               (char-numeric? (string-ref str (- k 2))))))
+      (define (numvec tag len ref x)
+        (if (> len 256)
+            (list 'numvec tag len)
+            (cons 'numvec (cons tag (map (lambda (i) (ref x i)) (iota len))))))
+      (define (walk x depth)
+        (cond ((> depth 80) 'deep)
+              ((procedure? x) 'proc)
+              ((symbol? x) (if (generated? x) (name x) x))
+              ((or (number? x) (string? x) (boolean? x) (null? x) (char? x)) x)
+              ((pair? x) (cons (walk (car x) (+ depth 1)) (walk (cdr x) depth)))
+              ((vector? x) (cons 'vector (map (lambda (e) (walk e (+ depth 1))) (vector->list x))))
+              ((f32vector? x) (numvec 'f32 (f32vector-length x) f32vector-ref x))
+              ((f64vector? x) (numvec 'f64 (f64vector-length x) f64vector-ref x))
+              ((s32vector? x) (numvec 's32 (s32vector-length x) s32vector-ref x))
+              ((s64vector? x) (numvec 's64 (s64vector-length x) s64vector-ref x))
+              ((u32vector? x) (numvec 'u32 (u32vector-length x) u32vector-ref x))
+              ((u64vector? x) (numvec 'u64 (u64vector-length x) u64vector-ref x))
+              ((and (array-morphism? x) (concrete-array? x))
+               (cases array-morphism x
+                 (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+                   (list 'concrete-array (walk data (+ depth 1)) shape strides offset dtype
+                         (if (< alloc-id 0) (name (list 'alloc-id alloc-id)) alloc-id)
+                         batch-axis))
+                 (else 'other)))
+              ((##sys#generic-structure? x)
+               (if (hash-table-ref/default path x #f)
+                   'cycle
+                   (begin
+                     (hash-table-set! path x #t)
+                     (let ((d (cons (##sys#slot x 0)
+                                    (map (lambda (i) (walk (##sys#slot x i) (+ depth 1)))
+                                         (iota (- (##sys#size x) 1) 1)))))
+                       (hash-table-set! path x #f)
+                       d))))
+              (else 'other)))
+      (walk x 0)))
+
+  (define (ssa-function-plan-summary f #!optional bindings)
+    "A description of the replay plan of the specialization of F that a
+     call with BINDINGS uses (by default, the most recently used one), or
+     #f when it has no plan yet.  Two
+     specializations have equal descriptions when their replay plans,
+     output specifications and buffer pools are the same: the
+     instructions with their buffers, shapes, strides, dtypes and segops,
+     and the dtype and size of each buffer and the buffer of each
+     allocation.  The description is an association list with the
+     entries plan, outputs, buffer-dtypes, buffer-sizes, assignment and
+     memory (the context-stats of the specialization's context).  For
+     tests and diagnostics: it compares the plans of a dry and a
+     computing trace (see dry-trace)."
+    (let* ((s (if bindings
+                  (let ((d (ssa-function-specialization f bindings)))
+                    (and d (cons (cdr (assq 'program d)) (cdr (assq 'context d)))))
+                  (let ((specs (ssa-function-specs f)))
+                    (and (pair? specs) (cons (spec-program (car specs)) (spec-ctx (car specs)))))))
+           (prog (and s (car s)))
+           (ctx (and s (cdr s))))
+      (and prog
+           (ssa-program-replay-plan prog)
+           (let ((pool (morphism-context-pool ctx)))
+             `((plan . ,(structure-description (ssa-program-replay-plan prog)))
+               (outputs . ,(structure-description (ssa-program-output-specs prog)))
+               (buffer-dtypes . ,(vector->list (buffer-pool-dtypes pool)))
+               (buffer-sizes . ,(vector->list (buffer-pool-sizes pool)))
+               (assignment . ,(vector->list (buffer-pool-assignment pool)))
+               (memory . ,(context-stats ctx)))))))
 
   (define (ssa-function-forget! f)
     "Drops all specializations of F; the next call compiles again.  A

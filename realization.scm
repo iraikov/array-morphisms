@@ -589,11 +589,13 @@
   (define (realize-morphism-expr/ctx ctx m)
     "Realize morphism-expr with an active dispatch context vector.
 
-    ctx is #(mode next-id! record! get-buf!) where:
+    ctx is #(mode next-id! record! get-buf! dry?) where:
       mode     - symbol 'trace or 'replay
       next-id! - (lambda ()) -> integer
       record!  - (lambda (id dtype size shape input-ids)) -> void
       get-buf! - (lambda (id dtype size)) -> typed-vector
+      dry?     - #t in a trace that records allocations without computing:
+                 the buffer is a zero vector that is never written
 
     Uses execute-blas-gemm/into! and execute-blas-gemv/into! to fill
     the pool buffer with BLAS kernels in both trace and replay modes, resolving
@@ -626,12 +628,15 @@
                      (next-id! (vector-ref ctx 1))
                      (record!  (vector-ref ctx 2))
                      (get-buf! (vector-ref ctx 3))
+                     (dry?     (vector-ref ctx 4))
                      (alloc-id (next-id!))
                      (input-ids (map get-allocation-id realized-operands))
                      ;; Obtain result buffer for this allocation slot.
                      (result-data
                       (case mode
-                        ((trace)  (allocate-nongc-typed-vector dtype size))
+                        ((trace)  (if dry?
+                                      (allocate-uncommitted-typed-vector dtype size)
+                                      (allocate-nongc-typed-vector dtype size)))
                         ((replay) (get-buf! alloc-id dtype size))
                         (else (error "realize-morphism-expr/ctx: unknown mode"
                                      mode))))
@@ -647,7 +652,9 @@
                      ;; the unconverted operands.
                      (batched?  (eq? op 'batch-matmul))
                      (blas-info
-                      (if batched?
+                      (and
+                       (not dry?)
+                       (if batched?
                           (let ((ops (promote-blas-operands op realized-operands dtype)))
                             (and (execute-blas-batch-matmul/into!
                                   (car ops) (cadr ops) result-data)
@@ -657,11 +664,13 @@
                                           (promote-blas-operands
                                            op realized-operands dtype)
                                           index-fn shape dtype metadata
-                                          batch-axis)))))
-                (when (and (not blas-info) (linalg-op? op))
+                                          batch-axis))))))
+                (when (and (not dry?) (not blas-info) (linalg-op? op))
                   (unsupported-linalg-error op realized-operands dtype))
                 ;; Fill result-data via BLAS/into! or the generic index kernel.
-                (if blas-info
+                (cond
+                  (dry? (void))
+                  (blas-info
                     (let ((blas-op  (car blas-info))
                           (blas-ops (cdr blas-info)))
                       (case blas-op
@@ -694,9 +703,10 @@
                                      r)))))
                         (else
                          (execute-index-fn index-fn result-data shape
-                                           realized-operands dtype))))
+                                           realized-operands dtype)))))
+                  (else
                     (execute-index-fn index-fn result-data shape
-                                      realized-operands dtype))
+                                      realized-operands dtype)))
                 ;; Record only in trace mode (replay reuses existing entries).
                 (when (eq? mode 'trace)
                   (record! alloc-id dtype size shape input-ids))
@@ -719,17 +729,21 @@
                      (next-id! (vector-ref ctx 1))
                      (record!  (vector-ref ctx 2))
                      (get-buf! (vector-ref ctx 3))
+                     (dry?     (vector-ref ctx 4))
                      (alloc-id (next-id!))
                      (input-id (get-allocation-id src)))
                 (case mode
                   ((trace)
-                   (let ((result-data (allocate-nongc-typed-vector dtype size)))
-                     (execute-framed-reduction
-                      op result-data shape
-                      src-data src-shape src-strides src-offset
-                      reduce-axes (reduction-index-fn-reducer index-fn)
-                      (reduction-index-fn-keepdims? index-fn) dtype src-dtype
-                      (reduction-index-fn-frame-rank index-fn))
+                   (let ((result-data (if dry?
+                                          (allocate-uncommitted-typed-vector dtype size)
+                                          (allocate-nongc-typed-vector dtype size))))
+                     (unless dry?
+                       (execute-framed-reduction
+                        op result-data shape
+                        src-data src-shape src-strides src-offset
+                        reduce-axes (reduction-index-fn-reducer index-fn)
+                        (reduction-index-fn-keepdims? index-fn) dtype src-dtype
+                        (reduction-index-fn-frame-rank index-fn)))
                      (record! alloc-id dtype size shape (list input-id))
                      (concrete-array result-data shape
                                      (compute-strides shape) 0 dtype

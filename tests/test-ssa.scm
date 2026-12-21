@@ -344,6 +344,67 @@
       (approx= loss-val (/ 14.0 3.0)))))
 
 
+;;;; The gradient of a sum or mean over axes of W, read through
+;;;; loss = sum(reduce(W, axes, keepdims?) * C).  Returns two values: whether
+;;;; dW equals C (divided by the reduced count for a mean) at every element,
+;;;; and the number of constants of the gradient program with at least as
+;;;; many elements as W, beyond those of the forward program.
+(define (reduction-grad-check op shape axes keepdims?)
+  (let* ((n      (apply * shape))
+         (r      (length shape))
+         (count  (apply * (map (lambda (a) (list-ref shape a)) axes)))
+         (out    (filter-map (lambda (i) (cond ((memv i axes) (and keepdims? 1))
+                                               (else (list-ref shape i))))
+                             (iota r)))
+         (c-size (apply * out))
+         (c-data (map (lambda (i) (+ 1.0 (* 0.25 i))) (iota c-size)))
+         (W-mv   (param-var (map (lambda (i) (* 0.01 i)) (iota n)) shape))
+         (C-mv   (input-var c-data out))
+         (red-mv ((if (eq? op 'sum) am:var-sum am:var-mean) W-mv axes keepdims?))
+         (loss   (am:var-sum (am:var* red-mv C-mv)))
+         (fwd    (morphism-to-ssa loss))
+         (large  (lambda (prog)
+                   (let ((k 0))
+                     (hash-table-walk (ssa-program-constants prog)
+                       (lambda (id m) (when (>= (shape-size (morph-shape m)) n) (set! k (+ k 1)))))
+                     k)))
+         (before (large fwd))
+         (joint  (ssa-vjp fwd (list (ssa-constant-id fwd (am:var-value W-mv)))
+                          (ssa-loss-binding-val fwd)))
+         (after  (large joint))
+         (dW     (cadr (ssa-results->lists (ssa-realize joint))))
+         (strides (compute-strides (list->vector shape)))
+         (c-strides (compute-strides (list->vector out)))
+         (expected
+          (map (lambda (i)
+                 (let* ((multi (linear-to-multi-index i (list->vector shape)))
+                        (kept  (filter-map (lambda (a) (cond ((memv a axes) (and keepdims? 0))
+                                                             (else (vector-ref multi a))))
+                                           (iota r)))
+                        (j     (multi-to-linear-index (list->vector kept) c-strides 0)))
+                   (/ (list-ref c-data j) (if (eq? op 'mean) count 1))))
+               (iota n))))
+    (values (lists-approx= dW expected) (- after before))))
+
+(test-group "ssa-vjp broadcasts reduction gradients without full-size constants"
+  (for-each
+   (lambda (case)
+     (apply (lambda (op shape axes keepdims?)
+              (let-values (((ok? extra) (reduction-grad-check op shape axes keepdims?)))
+                (test-assert (format "~a over axes ~a of ~a, keepdims ~a: gradient values" op axes shape keepdims?)
+                             ok?)
+                (test (format "~a over axes ~a of ~a, keepdims ~a: no full-size constant" op axes shape keepdims?)
+                      0 extra)))
+            case))
+   '((sum  (3 4 5)   (1)     #t)
+     (sum  (3 4 5)   (1)     #f)
+     (mean (3 4 5)   (0 2)   #f)
+     (mean (3 4 5)   (0 2)   #t)
+     (sum  (2 3 4 5) (1 3)   #f)
+     (sum  (70 60 2) (0 1)   #f)
+     (mean (70 60 2) (0 1 2) #t))))
+
+
 ;;;; ============================================================
 ;;;; Group 4: ssa-realize/ctx trace and replay
 ;;;; ============================================================

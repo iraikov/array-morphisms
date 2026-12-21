@@ -590,10 +590,24 @@ respect to some of its arguments:
   expression is built on the first call's argument arrays. The build
   procedure may then reach an argument through its own closure, as a layer
   that holds its weights does.
+- **Dry traces.** A first call that runs on another device traces on the
+  host only to record its buffer plan. That trace is dry: it records the
+  same allocations and builds the same replay plan as a computing trace,
+  but runs no kernel and commits no memory for its buffers. The
+  parameter `dry-trace` sets when: `#t` (the default) for calls on
+  another device, `#f` never (`AM_DRY_TRACE=0` sets this default), and
+  `'always` for every first call, a host call then replaying the plan to
+  get its results.
+- **Preparing.** `(ssa-function-prepare! f bindings)` compiles and traces
+  the specialization for `bindings` without running the call, so that
+  the next call replays. Use it to compile the specializations a run
+  needs before timing it.
 
 `ssa-function-stats` reports, for each specialization, its compile and
-trace times, its call count, its replay plan, the arguments it
-differentiates and the arguments its program does not read.
+trace times, whether its trace was dry, its call count, its replay plan,
+the arguments it differentiates and the arguments its program does not
+read. `ssa-function-plan-summary` describes a specialization's replay
+plan and buffer pool, so that two plans can be compared with `equal?`.
 nanograd's `make-am-function` wraps SSA functions for tensors and
 variable trees.
 Arguments may also be device arrays, which keep values on a device
