@@ -173,6 +173,54 @@
     (k . ,(dt-arr (dt-seq 32 0.2 0.5) '(32)))
     (a . ,(dt-arr '(0.7) '(1)))))
 
+;; A conv2d-fwd node as nanograd's var-conv2d builds it: x is [N,C,H,W] or
+;; [N,H,W,C], wt [C*KH*KW, CO], b [CO]; the output is [N*OH*OW, CO].
+(define (dt-conv x wt b k s p layout)
+  (let* ((xm (am:var-value x)) (xs (morph-shape xm)) (nhwc? (eq? layout 'nhwc))
+         (N (vector-ref xs 0))
+         (H (vector-ref xs (if nhwc? 1 2))) (W (vector-ref xs (if nhwc? 2 3)))
+         (out (lambda (n k s p) (+ 1 (quotient (+ n (* 2 p) (- k)) s))))
+         (OH (out H (car k) (car s) (car p))) (OW (out W (cadr k) (cadr s) (cadr p)))
+         (CO (vector-ref (morph-shape (am:var-value wt)) 1))
+         (y (am:make-var
+             (morphism-expr (gensym 'conv2d-) 'conv2d-fwd
+                            (list xm (am:var-value wt) (am:var-value b))
+                            (lambda (i) i) (vector (* N OH OW) CO) (morph-dtype xm)
+                            `((kernel-size . ,k) (stride . ,s) (padding . ,p)
+                              (spatial-output . (,OH ,OW))
+                              ,@(if nhwc? '((layout . nhwc)) '()))
+                            0)
+             #t)))
+    (am:morph-variable-parents-set! y (list x wt b))
+    y))
+
+(define (cnn-build layout)
+  ;; Two convolutions with ReLU, the second with stride 2 so that its
+  ;; windows overlap unevenly, and a loss that weights every output.  The
+  ;; second convolution's gradient with respect to its input adds three or
+  ;; more terms for most pixels, so the order of the additions shows in f32.
+  (lambda (args)
+    (let* ((x (dt-arg args 'x))
+           (nhwc? (eq? layout 'nhwc))
+           (h1 (am:var-relu (dt-conv x (dt-arg args 'w1) (dt-arg args 'b1)
+                                     '(3 3) '(1 1) '(1 1) layout)))
+           ;; [N*8*8, 4] back to an image of 4 channels.
+           (img (if nhwc?
+                    (am:var-reshape h1 '(2 8 8 4))
+                    (am:var-transpose (am:var-reshape h1 '(2 8 8 4)) '(0 3 1 2))))
+           (h2 (am:var-relu (dt-conv img (dt-arg args 'w2) (dt-arg args 'b2)
+                                     '(3 3) '(2 2) '(1 1) layout)))
+           (r (dt-arg args 'r)))
+      `((loss . ,(am:var-mean (am:var* h2 r)))))))
+
+(define (cnn-bindings layout dtype)
+  `((x . ,(dt-arr (dt-seq 256 1.0 0.0) (if (eq? layout 'nhwc) '(2 8 8 2) '(2 2 8 8)) dtype))
+    (w1 . ,(dt-arr (dt-seq 72 0.4 0.05) '(18 4) dtype))
+    (b1 . ,(dt-arr (dt-seq 4 0.1 0.2) '(4) dtype))
+    (w2 . ,(dt-arr (dt-seq 216 0.3 -0.02) '(36 6) dtype))
+    (b2 . ,(dt-arr (dt-seq 6 0.1 0.1) '(6) dtype))
+    (r . ,(dt-arr (dt-seq 192 1.3 0.4) '(32 6) dtype))))
+
 ;;;; ============================================================
 ;;;; Tests
 ;;;; ============================================================
@@ -240,6 +288,19 @@
   (check-dry-trace "Runge-Kutta step, fused"
                    (lambda () (make-ssa-function ode-step-build wrt: '(y k a) scalar-output: 'loss))
                    ode-bindings fusion: 'all)
+
+  ;; A computing trace runs each convolution with the executor its replay
+  ;; runs, so the trace's values equal the replay's bit for bit.
+  (for-each
+   (lambda (layout)
+     (for-each
+      (lambda (dtype)
+        (check-dry-trace (sprintf "convolutions, ~a, ~a" layout dtype)
+                         (lambda () (make-ssa-function (cnn-build layout) wrt: '(w1 b1 w2 b2)
+                                                       scalar-output: 'loss))
+                         (cnn-bindings layout dtype) tol: 0.0))
+      '(f32 f64)))
+   '(nchw nhwc))
 
   (test-group "ssa-function-prepare!"
     (let* ((bindings (regression-bindings 'f64))

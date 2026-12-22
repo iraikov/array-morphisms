@@ -103,6 +103,15 @@
 ;;; sets this default), and always for every first call, a host call then
 ;;; replaying the plan to compute its results.
 ;;;
+;;; Updates.  update: gives a procedure that builds more outputs from the
+;;; arguments and the gradients, such as an optimizer's step.  Each
+;;; specialization appends those expressions to its forward and backward
+;;; program, so that one call computes the gradients and uses them, and
+;;; the gradients never leave the program.  The update's outputs are
+;;; usually donated to the arguments they replace (the parameters, an
+;;; optimizer's state), and update-arguments: names the arguments only the
+;;; update reads.
+;;;
 ;;; Contexts.  By default each specialization owns a morphism context.  A
 ;;; function made with context: CTX runs in CTX instead, and so has one
 ;;; specialization only: a call with other argument shapes is an error.
@@ -145,6 +154,7 @@
           (only (chicken string) string-intersperse)
           (only (chicken process-context) get-environment-variable)
           (only (scheme time) current-jiffy jiffies-per-second)
+          (only (chicken sort) sort)
           (only srfi-1 filter filter-map find any every delete iota take
                 list-index delete-duplicates remove)
           (only srfi-69 make-hash-table hash-table-ref/default hash-table-set!)
@@ -172,7 +182,8 @@
 
   (define-record-type ssa-function
     (%make-ssa-function name build wrt scalar-output cotangents max-specializations context
-                        trace-with-arguments? specs donate observe calls loop-fns)
+                        trace-with-arguments? specs donate observe calls loop-fns
+                        update update-arguments)
     ssa-function?
     (name ssa-function-name)
     (build ssa-function-build)
@@ -186,7 +197,9 @@
     (donate ssa-function-donate)           ; ((output . argument) ...)
     (observe ssa-function-observe)         ; output names computed only on request
     (calls ssa-function-calls ssa-function-calls-set!)   ; calls so far
-    (loop-fns ssa-function-loop-fns ssa-function-loop-fns-set!))  ; ((until . frozen function) ...)
+    (loop-fns ssa-function-loop-fns ssa-function-loop-fns-set!)  ; ((until . frozen function) ...)
+    (update ssa-function-update)           ; procedure or #f
+    (update-arguments ssa-function-update-arguments))  ; names only the update reads
 
   ;; One compiled specialization.
   ;;   key        ((name shape dtype) ...) sorted by name
@@ -228,7 +241,8 @@
   (define (make-ssa-function build #!key (wrt '()) (scalar-output #f) (cotangents '())
                              (max-specializations #f) (context #f)
                              (trace-with-arguments? #f) (name 'ssa-function)
-                             (donate '()) (observe '()) (loss #f))
+                             (donate '()) (observe '()) (update #f) (update-arguments '())
+                             (loss #f))
     "A compiled function whose expression BUILD makes from its arguments.
 
      BUILD is a procedure of one argument, an association list from
@@ -258,7 +272,20 @@
      call consumes.  The output and the argument must have the same shape
      and dtype, which is checked when a specialization is compiled.
      OBSERVE lists outputs of BUILD computed only by calls that ask for
-     them (see ssa-function-call); they get no cotangents."
+     them (see ssa-function-call); they get no cotangents.
+
+     UPDATE, when given, is a procedure of two arguments that uses the
+     gradients inside the same program, such as an optimizer's update of
+     the parameters.  It receives an association list from every
+     argument name to its variable (the same variables BUILD receives,
+     plus those of UPDATE-ARGUMENTS) and one from the name of every
+     differentiated argument to a variable holding its gradient, and it
+     returns an association list of more outputs, whose names must differ
+     from those of BUILD.  UPDATE-ARGUMENTS lists arguments that only
+     UPDATE reads: BUILD does not receive them, and a function traced on
+     its arguments may bind them to device arrays on another device.  The
+     gradients then stay inside the program: a call returns no
+     gradients.  The outputs of UPDATE may be donated like any other."
     (let ((wrt? (cond ((procedure? wrt) wrt)
                       ((list? wrt) (lambda (n) (and (memq n wrt) #t)))
                       (else (error 'make-ssa-function "wrt must be a list or a predicate" wrt)))))
@@ -277,6 +304,12 @@
                => (lambda (a) (error 'make-ssa-function (sprintf "argument ~a receives two donated outputs" a))))))
       (unless (and (list? observe) (every symbol? observe))
         (error 'make-ssa-function "observe must be a list of output names" observe))
+      (unless (or (not update) (procedure? update))
+        (error 'make-ssa-function "update must be a procedure of the arguments and the gradients" update))
+      (unless (and (list? update-arguments) (every symbol? update-arguments))
+        (error 'make-ssa-function "update-arguments must be a list of argument names" update-arguments))
+      (when (and (pair? update-arguments) (not update))
+        (error 'make-ssa-function "update-arguments: names arguments of an update, but no update: is given"))
       (for-each (lambda (o)
                   (when (or (eq? o scalar-output) (and (list? cotangents) (memq o cotangents)))
                     (error 'make-ssa-function
@@ -285,7 +318,7 @@
                     (error 'make-ssa-function (sprintf "observed output ~a cannot be donated" o))))
                 observe)
       (%make-ssa-function name build wrt? scalar-output cotangents max-specializations context
-                          trace-with-arguments? '() donate observe 0 '())))
+                          trace-with-arguments? '() donate observe 0 '() update update-arguments)))
 
   ;;; ================================================================
   ;;; Helpers
@@ -327,16 +360,10 @@
           bindings)))
 
   (define (sort-by-name entries)
-    ;; Insertion sort by the symbol name of the first element.
-    (let insert-all ((xs entries) (acc '()))
-      (if (null? xs)
-          acc
-          (insert-all (cdr xs)
-                      (let insert ((x (car xs)) (acc acc))
-                        (cond ((null? acc) (list x))
-                              ((string<? (symbol->string (car x)) (symbol->string (caar acc)))
-                               (cons x acc))
-                              (else (cons (car acc) (insert x (cdr acc))))))))))
+    ;; Sorts by the symbol name of the first element.  Each name is
+    ;; converted to a string once, since symbol->string copies it.
+    (map cdr (sort (map (lambda (e) (cons (symbol->string (car e)) e)) entries)
+                   (lambda (a b) (string<? (car a) (car b))))))
 
   (define (as-variable v)
     (cond ((morph-variable? v) v)
@@ -355,8 +382,11 @@
     ;; arrays, or with trace-with-arguments? the bound arrays themselves
     ;; when they are row-major and not already used by another argument.
     (when (ssa-function-trace-with-arguments? f)
+      ;; Only the update reads its own arguments, through their variables,
+      ;; so they may stay on the device.
       (let ((remote (filter (lambda (b)
-                              (and (device-array? (cdr b)) (not (host-device? (device-array-device (cdr b))))))
+                              (and (device-array? (cdr b)) (not (host-device? (device-array-device (cdr b))))
+                                   (not (memq (car b) (ssa-function-update-arguments f)))))
                             bindings)))
         (when (pair? remote)
           (let ((fname (ssa-function-name f)))
@@ -398,13 +428,18 @@
     (let* ((t0 (now-ms))
            (wrt? (lambda (n) (and (memq n wrt-names) #t)))
            (placeholders (trace-arrays f key bindings))
-           (arg-vars (map (lambda (p)
-                            (cons (car p) (make-var (cdr p) (wrt? (car p)))))
-                          placeholders))
+           (all-arg-vars (map (lambda (p)
+                                (cons (car p) (make-var (cdr p) (wrt? (car p)))))
+                              placeholders))
+           (update-args (ssa-function-update-arguments f))
+           (arg-vars (if (pair? update-args)
+                         (filter (lambda (a) (not (memq (car a) update-args))) all-arg-vars)
+                         all-arg-vars))
            (outs (let ((o ((ssa-function-build f) arg-vars)))
                    (unless (and (list? o) (every pair? o) (pair? o))
                      (error 'make-ssa-function "build must return a non-empty alist of outputs" o))
-                   (check-declared-names f (map car o) (map car key))
+                   (unless (ssa-function-update f)
+                     (check-declared-names f (map car o) (map car key)))
                    ;; Observed outputs not asked for are left out, and so is
                    ;; every value only they need.
                    (filter-map (lambda (e)
@@ -412,7 +447,7 @@
                                           (memq (car e) observed))
                                       (cons (car e) (as-variable (cdr e)))))
                                o)))
-           (_ (check-donations f outs key))
+           (_ (unless (ssa-function-update f) (check-donations f outs key)))
            (out-names (map car outs))
            (scalar (ssa-function-scalar-output f))
            (cots (let ((c (ssa-function-cotangents f)))
@@ -458,7 +493,12 @@
                        (extra-names (filter (lambda (n) (not (eq? n scalar))) out-names))
                        (extras (map (lambda (n) (list-ref fwd-vals (alist-position n outs)))
                                     extra-names))
-                       (joint (ssa-vjp fwd params scalar-val extra-outputs: extras seeds: seeds))
+                       ;; With an update, the program is extended
+                       ;; after this and fused at its first trace.
+                       (joint (if (ssa-function-update f)
+                                  (parameterize ((segop-fusion #f))
+                                    (ssa-vjp fwd params scalar-val extra-outputs: extras seeds: seeds))
+                                  (ssa-vjp fwd params scalar-val extra-outputs: extras seeds: seeds)))
                        (base (if scalar 1 0))
                        (np (length params)))
                   (unless (or scalar (pair? cots))
@@ -475,10 +515,57 @@
                                                  (zero-array (cadr k) (caddr k)))))))
                                wrt-names)
                           seed-cids)))))
-        (%make-specialization key wrt-names program
-                              (or (ssa-function-context f) (make-morphism-context))
-                              arg-cids seed-cids outputs grads (make-hash-table) 0
-                              (- (now-ms) t0) #f #f observed #f))))
+        (let-values (((program arg-cids outputs grads)
+                      (if (ssa-function-update f)
+                          (with-update f key placeholders all-arg-vars outs program outputs grads)
+                          (values program arg-cids outputs grads))))
+          (%make-specialization key wrt-names program
+                                (or (ssa-function-context f) (make-morphism-context))
+                                arg-cids seed-cids outputs grads (make-hash-table) 0
+                                (- (now-ms) t0) #f #f observed #f)))))
+
+  (define (with-update f key placeholders arg-vars outs program outputs grads)
+    ;; PROGRAM extended with the outputs of F's update, which reads the
+    ;; arguments ARG-VARS and the gradients of PROGRAM.  OUTS are the
+    ;; outputs of the build, OUTPUTS their positions in PROGRAM and GRADS
+    ;; the gradients (positions, or zero arrays).  Returns the new program,
+    ;; the argument constants, the positions of every output, and no
+    ;; gradients: (values program arg-cids outputs ()).
+    (let* ((prog-outs (ssa-program-outputs program))
+           ;; Each gradient is a stand-in array that the extension replaces
+           ;; by the program's value; a zero gradient is its zero array.
+           (grad-arrays (map (lambda (g)
+                               (cons (car g)
+                                     (if (integer? (cdr g))
+                                         (let ((k (assq (car g) key)))
+                                           (stand-in-array (cadr k) (caddr k)))
+                                         (cdr g))))
+                             grads))
+           (stand-ins (filter-map (lambda (g a) (and (integer? (cdr g))
+                                                     (cons (cdr a) (list-ref prog-outs (cdr g)))))
+                                  grads grad-arrays))
+           (grad-vars (map (lambda (a) (cons (car a) (make-var (cdr a) #f))) grad-arrays))
+           (ups (let ((u ((ssa-function-update f) arg-vars grad-vars)))
+                  (unless (and (list? u) (every (lambda (e) (and (pair? e) (symbol? (car e)))) u))
+                    (error 'make-ssa-function
+                           (sprintf "~a: the update must return an association list of outputs" (ssa-function-name f))))
+                  (map (lambda (e) (cons (car e) (as-variable (cdr e)))) u)))
+           (clash (filter (lambda (e) (assq (car e) outs)) ups))
+           (_ (when (pair? clash)
+                (error 'make-ssa-function
+                       (sprintf "~a: the update returns ~a, which the build returns too; name the update's outputs otherwise"
+                                (ssa-function-name f) (string-join (map (lambda (e) (symbol->string (car e))) clash) ", ")))))
+           (all-outs (append outs ups))
+           (_ (begin (check-declared-names f (map car all-outs) (map car key))
+                     (check-donations f all-outs key)))
+           (kept (map (lambda (o) (list-ref prog-outs (cdr o))) outputs))
+           (new (ssa-program-extend program (map cdr ups) stand-ins kept))
+           (arg-cids (map (lambda (p)
+                            (let ((v (ssa-constant-id new (cdr p))))
+                              (cons (car p) (and v (ssa-value-id v)))))
+                          placeholders)))
+      (let ((names (append (map car outputs) (map car ups))))
+        (values new arg-cids (map cons names (iota (length names))) '()))))
 
   (define (check-declared-names f out-names arg-names)
     ;; The outputs and arguments named by donate: and observe: exist.
@@ -944,6 +1031,7 @@
     ;; where(until, argument, output), with until the value of the argument
     ;; UNTIL-ARG: once the stop condition holds, iterations leave the state
     ;; as it is.
+    (check-no-update f)
     (or (let ((e (assq until-arg (ssa-function-loop-fns f)))) (and e (cdr e)))
         (let* ((build (ssa-function-build f))
                (donate (ssa-function-donate f))
@@ -962,6 +1050,12 @@
           (ssa-function-loop-fns-set! f (cons (cons until-arg g) (ssa-function-loop-fns f)))
           g)))
 
+  (define (check-no-update f)
+    (when (ssa-function-update f)
+      (error 'ssa-function-loop
+             (sprintf "~a: a loop with until: runs a variant of the function without its update; loop with steps: instead, or call the function in a loop of your own"
+                      (ssa-function-name f)))))
+
   (define (held-name o)
     ;; The hidden argument that holds output O in a held loop variant.
     (string->symbol (string-append (symbol->string o) "/held")))
@@ -973,6 +1067,7 @@
     ;; held a hidden argument to which the output is donated.  Once the stop
     ;; condition holds, every output of an iteration equals the last
     ;; counted iteration's.
+    (check-no-update f)
     (let ((key (list 'held until-arg extras)))
       (or (let ((e (assoc key (ssa-function-loop-fns f)))) (and e (cdr e)))
           (let* ((build (ssa-function-build f))

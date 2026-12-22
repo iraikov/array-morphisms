@@ -616,4 +616,71 @@
                 (and (close? (out o 'z) expected 1e-12)
                      (loop (+ k 1) (rewrap (arg o 'z)) (arr expected '(3 3)))))))))))
 
+
+(import (only array-morphisms-device-array device-put device-get host-device device-array-live?)
+        (only (chicken condition) get-condition-property)
+        (only (chicken string) substring-index))
+
+;; True when THUNK signals an error whose message contains TEXT.
+(define (fails-with? text thunk)
+  (handle-exceptions e
+    (let ((m (get-condition-property e 'exn 'message #f)))
+      (and (string? m) (substring-index text m) #t))
+    (thunk)
+    #f))
+
+(test-group "SSA functions: an update inside the call"
+
+  ;; Least squares in w, with an SGD step on w inside the call; u is a
+  ;; parameter the loss does not reach, so its gradient is zero.
+  (let* ((x (arr (seq 6 0.5 0.1) '(3 2)))
+         (t (arr '(1 0 2) '(3 1)))
+         (w0 (arr '(0.1 -0.2) '(2 1)))
+         (u0 (arr '(0.3 0.4) '(2)))
+         (lr (arr '(0.05) '(1)))
+         (build (lambda (args)
+                  (let ((d (am:var- (am:var-matmul (arg args 'x) (arg args 'w)) (arg args 't))))
+                    `((loss . ,(am:var-mean (am:var* d d)))))))
+         (sgd (lambda (args grads)
+                (let ((lr (am:var-value (arg args 'lr))))
+                  (map (lambda (n)
+                         (cons (if (eq? n 'w) 'w-new 'u-new)
+                               (morph- (am:var-value (arg args n)) (morph* lr (am:var-value (arg grads n))))))
+                       '(w u)))))
+         (plain (make-ssa-function build wrt: '(w u) scalar-output: 'loss))
+         (fused (make-ssa-function build wrt: '(w u) scalar-output: 'loss name: 'fused
+                                   update: sgd update-arguments: '(lr)
+                                   donate: '((w-new . w) (u-new . u))))
+         (by-hand (lambda (steps)
+                    (let loop ((k 0) (w w0) (losses '()))
+                      (if (= k steps)
+                          (values (reverse losses) (to-list w))
+                          (let-values (((o g) (ssa-function-call plain `((x . ,x) (w . ,w) (u . ,u0) (t . ,t)) copy?: #t)))
+                            (loop (+ k 1) (realize (morph- w (morph* lr (arg g 'w))))
+                                  (cons (out o 'loss) losses))))))))
+    (let-values (((ref-losses ref-w) (by-hand 3)))
+      (let loop ((k 0) (w (device-put w0 (host-device))) (u (device-put u0 (host-device))) (losses '()) (grads '()))
+        (if (< k 3)
+            (let-values (((o g) (ssa-function-call fused `((x . ,x) (w . ,w) (u . ,u) (t . ,t) (lr . ,lr)))))
+              (loop (+ k 1) (arg o 'w-new) (arg o 'u-new) (cons (out o 'loss) losses) (cons g grads)))
+            (begin
+              (test "the losses equal those of the step and the update by hand" ref-losses (reverse losses))
+              (test "and so does the parameter" ref-w (to-list (device-get w)))
+              (test "a parameter no gradient reaches is left as it was" (to-list u0) (to-list (device-get u)))
+              (test-assert "the calls return no gradients" (every null? grads))))))
+    (let ((w (device-put w0 (host-device))))
+      (let-values (((o g) (ssa-function-call fused `((x . ,x) (w . ,w) (u . ,(device-put u0 (host-device)))
+                                                     (t . ,t) (lr . ,lr)))))
+        (test-assert "the parameter's device array is consumed by its donated update"
+          (not (device-array-live? w)))))
+    (test-assert "the update's outputs must not repeat the build's"
+      (let ((f (make-ssa-function build wrt: '(w) scalar-output: 'loss name: 'clash
+                                  update: (lambda (args grads) `((loss . ,(am:var-value (arg grads 'w))))))))
+        (fails-with? "the update returns loss, which the build returns too"
+                     (lambda () (ssa-function-call f `((x . ,x) (w . ,w0) (t . ,t)))))))
+    (test-assert "update-arguments: needs update:"
+      (fails-with? "no update: is given" (lambda () (make-ssa-function build update-arguments: '(lr)))))
+    (test-assert "a loop with until: refuses a function with an update"
+      (fails-with? "without its update" (lambda () (ssa-function-loop-function fused 'w-new))))))
+
 (test-exit)

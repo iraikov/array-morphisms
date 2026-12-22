@@ -798,6 +798,48 @@ updated on a device without a second buffer:
   to it may be partly overwritten. They are marked as written by a failed
   call, and using one again is reported with that call's error.
 
+### Updates inside the call
+
+`update:` in `make-ssa-function` adds outputs computed from the
+gradients in the same program, such as an optimizer's step. Each
+specialization appends these expressions to its forward and backward
+program, so one call computes the gradients and uses them, and the
+gradients never leave the program: the call returns no gradients.
+`update-arguments:` names the arguments only the update reads, such as a
+learning rate or an optimizer's state; the build procedure does not
+receive them.
+
+```scheme
+;; Least squares in w, with an SGD step on w inside each call.
+(define f
+  (make-ssa-function
+   (lambda (args)
+     (let ((d (var- (var-matmul (cdr (assq 'x args)) (cdr (assq 'w args)))
+                    (cdr (assq 't args)))))
+       `((loss . ,(var-mean (var* d d))))))
+   wrt: '(w) scalar-output: 'loss
+   update: (lambda (args grads)       ; variables of the arguments and of the gradients
+             (let ((w  (var-value (cdr (assq 'w args))))
+                   (g  (var-value (cdr (assq 'w grads))))
+                   (lr (var-value (cdr (assq 'lr args)))))
+               `((w-new . ,(morph- w (morph* lr g))))))
+   update-arguments: '(lr)
+   donate: '((w-new . w))))
+
+;; Each call returns the loss and w-new, written over the device array of w.
+(define-values (outs grads)
+  (ssa-function-call f `((x . ,x) (w . ,w) (t . ,t) (lr . ,lr))))
+```
+
+- The update's outputs must not have the names of the build's outputs.
+- A function traced on its arguments may bind the update's arguments to
+  device arrays on another device, since only the update reads them.
+- `ssa-function-loop` with `until:` refuses a function with an update;
+  a loop with `steps:` runs it.
+- nanograd's training state (`device-train-place` of nanograd-device-train)
+  folds clipping, the optimizer and a moving average into a compiled
+  function this way.
+
 ### Calls that do not wait
 
 `ssa-function-call/async` queues a call and returns at once, with three

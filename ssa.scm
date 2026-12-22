@@ -45,6 +45,7 @@
 
    ;; Compilation
    morphism-to-ssa
+   ssa-program-extend
    ssa-constant-id
    ssa-value-of
    ssa-loss-binding-val
@@ -1441,6 +1442,41 @@
      (ssa-program-n-params prog)
      #f #f #f #t)))
 
+(define (conv-binding? b)
+  (and (not (fused-binding? b))
+       (memq (ssa-binding-op b) '(im2col col2im conv2d-fwd conv2d-bwd-data conv2d-bwd-weights))
+       #t))
+
+(define (realize-conv-binding ctx b inputs)
+  "Realize convolution binding b (im2col, col2im, conv2d-fwd,
+   conv2d-bwd-data or conv2d-bwd-weights) on the concrete arrays inputs,
+   through the convolution executor a replay plan would select, so that a
+   trace and the replay of its plan add the same numbers in the same order.
+   The output is allocated through context ctx, or as a fresh array when
+   ctx is #f.  Returns the output array, or #f when the binding is not a
+   convolution the executors know, which the caller then realizes from
+   its reference decomposition (a replay plan cannot compile it either)."
+  (let* ((shape (ssa-binding-shape b))
+         (dtype (ssa-binding-dtype b))
+         (sg    (lower-conv-binding (ssa-binding-op b) (ssa-binding-meta b) inputs
+                                    (iota (length inputs)) 0 shape (compute-strides shape) dtype)))
+    (and (conv-segop-geom sg)
+         (let* ((in-v  (list->vector inputs))
+                (deref (lambda (k) (vector-ref in-v k)))
+                ;; The executor is chosen only when the buffer is filled: a
+                ;; convolution's executor allocates its image-column buffer,
+                ;; which a dry trace does not need.
+                (run!  (lambda (bufs)
+                         (let ((sel (or (select-segop-executor sg)
+                                        (error "realize-conv-binding: no backend accepts the convolution"
+                                               (ssa-binding-name b)))))
+                           ((cdr sel) deref (car bufs))))))
+           (if ctx
+               (car (realize-segop/ctx ctx inputs (list (cons shape dtype)) run!))
+               (let ((buf (allocate-typed-vector dtype (shape-size shape))))
+                 (run! (list buf))
+                 (concrete-array buf shape (compute-strides shape) 0 dtype -1 -1)))))))
+
 (define (realize-fused-binding ctx b inputs)
   "Realize fused binding b on the concrete arrays inputs, through its segop
    executor, the one a replay plan would select.  The outputs are
@@ -1475,6 +1511,69 @@
 ;;; nodes become SSA bindings.
 ;;; ============================================================
 
+(define (compile-morphisms! constants visited-eb bindings-stack roots)
+  ;; Adds to the program being built the bindings that compute the
+  ;; morph-variables ROOTS, and returns their ssa-values.  CONSTANTS is
+  ;; the table of constants, VISITED-EB maps the stable id of every
+  ;; morphism already compiled to its value, and BINDINGS-STACK holds the
+  ;; bindings, newest first.
+  (define (emit-binding! op inputs shape dtype meta)
+    (let* ((bid (gensym 'bid-))
+           (b   (make-ssa-binding bid op inputs shape dtype meta)))
+      (stack-push! bindings-stack b)  ; O(1); reversed at end
+      (binding-ref bid)))
+
+  (define (visit m)
+    (or (env-builder-lookup visited-eb (morph-stable-id m))
+        (cases array-morphism m
+
+          (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+            (let* ((cid (gensym 'cid-))
+                   (v   (const-ref cid)))
+              (hash-table-set! constants cid m)
+              (env-builder-extend! visited-eb (morph-stable-id m) v)
+              v))
+
+          (morphism-expr (morph-id op operands index-fn shape dtype metadata batch-axis)
+            (let* ((input-vals (map visit operands))
+                   ;; Normalize: morph-transpose stores key 'permutation; we use 'perm.
+                   ;; morph-map stores its procedure under 'function; the map
+                   ;; bindings of ssa-vjp, and rebuild-morphism, use 'fn.
+                   (norm-meta  (case op
+                                 ((transpose)
+                                  (let ((pe (assq 'permutation metadata)))
+                                    (if pe
+                                        (cons (cons 'perm (cdr pe))
+                                              (filter (lambda (x)
+                                                        (not (eq? (car x) 'permutation)))
+                                                      metadata))
+                                        metadata)))
+                                 ((map)
+                                  (let ((fe (assq 'function metadata)))
+                                    (if (and fe (not (assq 'fn metadata)))
+                                        (cons (cons 'fn (cdr fe)) metadata)
+                                        metadata)))
+                                 (else metadata)))
+                   (meta       (cons (cons 'index-fn index-fn) norm-meta))
+                   (v          (emit-binding! op input-vals shape dtype meta)))
+              (env-builder-extend! visited-eb (morph-stable-id m) v)
+              v))
+
+          (reduction-morphism (morph-id rop operand reduce-axes index-fn shape dtype batch-axis)
+            (let* ((src-val (visit operand))
+                   (frame-rank (reduction-index-fn-frame-rank index-fn))
+                   (meta    (append
+                             (list (cons 'axes reduce-axes)
+                                   (cons 'index-fn index-fn)
+                                   (cons 'src-shape (morph-shape operand))
+                                   (cons 'keepdims? (reduction-index-fn-keepdims? index-fn)))
+                             (if (> frame-rank 0) (list (cons 'frame-rank frame-rank)) '())))
+                   (v       (emit-binding! (list 'reduce rop) (list src-val) shape dtype meta)))
+              (env-builder-extend! visited-eb (morph-stable-id m) v)
+              v)))))
+
+  (map (lambda (v) (visit (am:var-value v))) roots))
+
 (define (morphism-to-ssa loss-mv)
   "Compile the morph-variable graph rooted at loss-mv into an SSA program.
    Returns an ssa-program with outputs = (list loss-binding-val) and n-params = 0.
@@ -1483,67 +1582,37 @@
    once."
   (let* ((constants   (make-hash-table))  ; cid-symbol -> concrete-array
          (visited-eb  (make-env-builder)) ; stable-id (symbol) -> ssa-value
-         (bindings-stack (make-stack)))   ; bindings, newest first (reverse topo order)
+         (bindings-stack (make-stack))    ; bindings, newest first (reverse topo order)
+         (root-vals (compile-morphisms! constants visited-eb bindings-stack
+                                        (if (list? loss-mv) loss-mv (list loss-mv)))))
+    (make-ssa-program constants (env-builder-env visited-eb)
+                      (reverse (stack->list bindings-stack)) root-vals 0 #f #f #f)))
 
-    (define (emit-binding! op inputs shape dtype meta)
-      (let* ((bid (gensym 'bid-))
-             (b   (make-ssa-binding bid op inputs shape dtype meta)))
-        (stack-push! bindings-stack b)  ; O(1); reversed at end
-        (binding-ref bid)))
+(define (ssa-program-extend prog roots stand-ins outputs)
+  "A program that computes what PROG computes and then the morph-variables
+   ROOTS, which may read the values of PROG.
 
-    (define (visit m)
-      (or (env-builder-lookup visited-eb (morph-stable-id m))
-          (cases array-morphism m
-
-            (concrete-array (data shape strides offset dtype alloc-id batch-axis)
-              (let* ((cid (gensym 'cid-))
-                     (v   (const-ref cid)))
-                (hash-table-set! constants cid m)
-                (env-builder-extend! visited-eb (morph-stable-id m) v)
-                v))
-
-            (morphism-expr (morph-id op operands index-fn shape dtype metadata batch-axis)
-              (let* ((input-vals (map visit operands))
-                     ;; Normalize: morph-transpose stores key 'permutation; we use 'perm.
-                     ;; morph-map stores its procedure under 'function; the map
-                     ;; bindings of ssa-vjp, and rebuild-morphism, use 'fn.
-                     (norm-meta  (case op
-                                   ((transpose)
-                                    (let ((pe (assq 'permutation metadata)))
-                                      (if pe
-                                          (cons (cons 'perm (cdr pe))
-                                                (filter (lambda (x)
-                                                          (not (eq? (car x) 'permutation)))
-                                                        metadata))
-                                          metadata)))
-                                   ((map)
-                                    (let ((fe (assq 'function metadata)))
-                                      (if (and fe (not (assq 'fn metadata)))
-                                          (cons (cons 'fn (cdr fe)) metadata)
-                                          metadata)))
-                                   (else metadata)))
-                     (meta       (cons (cons 'index-fn index-fn) norm-meta))
-                     (v          (emit-binding! op input-vals shape dtype meta)))
-                (env-builder-extend! visited-eb (morph-stable-id m) v)
-                v))
-
-            (reduction-morphism (morph-id rop operand reduce-axes index-fn shape dtype batch-axis)
-              (let* ((src-val (visit operand))
-                     (frame-rank (reduction-index-fn-frame-rank index-fn))
-                     (meta    (append
-                               (list (cons 'axes reduce-axes)
-                                     (cons 'index-fn index-fn)
-                                     (cons 'src-shape (morph-shape operand))
-                                     (cons 'keepdims? (reduction-index-fn-keepdims? index-fn)))
-                               (if (> frame-rank 0) (list (cons 'frame-rank frame-rank)) '())))
-                     (v       (emit-binding! (list 'reduce rop) (list src-val) shape dtype meta)))
-                (env-builder-extend! visited-eb (morph-stable-id m) v)
-                v)))))
-
-    (let ((root-vals (map (lambda (v) (visit (am:var-value v)))
-                          (if (list? loss-mv) loss-mv (list loss-mv)))))
+   A concrete array that PROG already has as a constant (the same array,
+   by identity) is that constant.  STAND-INS is a list of pairs (array .
+   value): wherever ROOTS read the concrete array, they read the ssa-value
+   of PROG instead, such as one of its outputs.  The new program shares
+   PROG's table of constants, which receives the other arrays ROOTS read.
+   Its outputs are the ssa-values OUTPUTS followed by the values of ROOTS,
+   and its bindings are PROG's followed by the new ones.  PROG must have no
+   fused bindings and must not have been realized; the new program is
+   fused at its first trace, under the fusion policy then in effect."
+  (when (any fused-binding? (ssa-program-bindings prog))
+    (error "ssa-program-extend: the program has fused bindings"))
+  (let* ((constants (ssa-program-constants prog))
+         (visited-eb (make-env-builder (ssa-program-morph-to-val prog)))
+         (bindings-stack (make-stack)))
+    (for-each (lambda (s) (env-builder-extend! visited-eb (morph-stable-id (car s)) (cdr s)))
+              stand-ins)
+    (let ((root-vals (compile-morphisms! constants visited-eb bindings-stack roots)))
       (make-ssa-program constants (env-builder-env visited-eb)
-                        (reverse (stack->list bindings-stack)) root-vals 0 #f #f #f))))
+                        (append (ssa-program-bindings prog) (reverse (stack->list bindings-stack)))
+                        (append outputs root-vals)
+                        (ssa-program-n-params prog) #f #f #f))))
 
 
 ;;; ============================================================
@@ -2954,7 +3023,8 @@
              (for-each (lambda (o r) (hash-table-set! values (fused-out-name o) r))
                        (fused-binding-outs b) (realize-fused-binding #f b inputs))
              (hash-table-set! values (ssa-binding-name b)
-                              (realize (rebuild-morphism b inputs))))))
+                              (or (and (conv-binding? b) (realize-conv-binding #f b inputs))
+                                  (realize (rebuild-morphism b inputs)))))))
      (ssa-program-bindings prog))
     ;; Collect outputs
     (map (lambda (ov)
@@ -3658,7 +3728,10 @@
                                     (ssa-binding-inputs b)))
                    (is-output? (env-builder-lookup output-bids-eb (ssa-binding-name b)))
                    (ctr-before (context-counter ctx))
-                   (result     (realize/ctx ctx (rebuild-morphism b inputs)))
+                   ;; A convolution runs its replay executor, so that the
+                   ;; trace rounds as the replay does.
+                   (result     (or (and (conv-binding? b) (realize-conv-binding ctx b inputs))
+                                   (realize/ctx ctx (rebuild-morphism b inputs))))
                    (is-pool?   (> (context-counter ctx) ctr-before))
                    (stored
                     (if is-output?
