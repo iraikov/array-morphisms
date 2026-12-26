@@ -564,4 +564,56 @@
     (let ((e (error-of (lambda () (ssa-function-loop (make-step) (start (host-device)) until: 'done estimate: "est")))))
       (test-assert "estimate: must name an output" (and e (substring-index "estimate: must name an output" (message-of e)))))))
 
+;;;; ============================================================
+;;;; Device memory
+;;;; ============================================================
+
+(test-group "device memory"
+  (test "the host device keeps no account of its memory" #f (device-memory-info (host-device)))
+  (test "byte counts in binary units"
+        '("512 bytes" "1.5 KiB" "12.5 MiB" "95.6 GiB")
+        (map device-bytes-text (list 512 1536 (* 25 512 1024) 102626885632)))
+  (let* ((gib (expt 1024 3))
+         (memory `((total . ,(* 96 gib)) (free . ,(* 80 gib)) (free-estimated? . #f) (held . ,(* 6 gib))
+                   (held-by . (("the plan 'step'" . ,(* 4 gib)) ("device arrays" . ,(* 2 gib))))
+                   (max-allocation . ,(* 96 gib))))
+         (dev (object ((device? self) #t) ((device-name self) "Test GPU") ((device-label self) "test (Test GPU)")
+                      ((device-memory-info self) memory)))
+         (e (error-of (lambda () (device-out-of-memory-error 'alloc dev (* 125 gib) "a buffer for the plan 'step'")))))
+    (test-assert "the condition is out of memory" (and e (device-out-of-memory? e)))
+    (test-assert "and an exn" (and e ((condition-predicate 'exn) e)))
+    (test "its properties"
+          (list dev (* 125 gib) "a buffer for the plan 'step'" 'memory (* 96 gib) (* 80 gib) (* 96 gib))
+          (list (device-out-of-memory-device e) (device-out-of-memory-requested e) (device-out-of-memory-purpose e)
+                (device-out-of-memory-reason e) (device-out-of-memory-total e) (device-out-of-memory-free e)
+                (device-out-of-memory-max-allocation e)))
+    (test "the owners, largest first" '("the plan 'step'" "device arrays") (map car (device-out-of-memory-held-by e)))
+    (test "the message says what needed how much, what the device has, and who holds the rest"
+          (string-append "The device test (Test GPU) has too little memory for a buffer for the plan 'step': "
+                         "it needs 125.0 GiB; the device has 96.0 GiB in all and 80.0 GiB free. "
+                         "This process already holds 6.0 GiB on the device: the plan 'step' 4.0 GiB, device arrays 2.0 GiB. "
+                         "The driver and other processes use 10.0 GiB. "
+                         "Use smaller arrays or batches, or free the device arrays and functions you no longer need "
+                         "(device-array-free!, ssa-function-forget!).")
+          (message-of e))
+    (let ((e2 (error-of (lambda ()
+                          (device-out-of-memory-error 'alloc dev (* 2 gib) "a device array"
+                                                      memory: '((total . 1000000000) (free . 900000000)
+                                                                (free-estimated? . #t) (held . 0) (held-by)))))))
+      (test-assert "an estimated free count says about, and nothing held is said"
+                   (and (substring-index "about 858.3 MiB free. This process holds no other memory" (message-of e2))
+                        (not (substring-index "driver" (message-of e2))))))
+    (let ((e3 (error-of (lambda ()
+                          (device-out-of-memory-error 'alloc dev (* 3 gib) "a device array" reason: 'buffer-limit
+                                                      memory: `((total . ,(* 4 gib)) (max-allocation . ,gib)))))))
+      (test "a request above the largest buffer"
+            "The device test (Test GPU) cannot hold a device array in one buffer: it needs 3.0 GiB, and the device allows at most 1.0 GiB per buffer. Use smaller arrays or batches."
+            (message-of e3)))
+    (let ((e4 (error-of (lambda () (device-out-of-memory-error 'alloc dev 10 "x" memory: #f
+                                                               conditions: (list (make-property-condition 'backend 'code 2)))))))
+      (test "without an account, the message says only what was needed"
+            "The device test (Test GPU) has too little memory for x, which needs 10 bytes. This process holds no other memory on the device. Use smaller arrays or batches, or free the device arrays and functions you no longer need (device-array-free!, ssa-function-forget!)."
+            (message-of e4))
+      (test "further conditions are composed in" 2 (get-condition-property e4 'backend 'code #f)))))
+
 (test-end "device arrays")

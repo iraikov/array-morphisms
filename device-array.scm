@@ -27,6 +27,12 @@
 ;;; on the wrong device or a device array that was consumed, is signalled
 ;;; as a condition of kinds exn and device-array, whose properties say
 ;;; which function, which arguments and what each argument's history is.
+;;;
+;;; Device memory.  A device that keeps an account of its memory answers
+;;; device-memory-info.  When a device cannot give the memory something
+;;; needs, its backend signals a condition of kinds exn and
+;;; device-out-of-memory, whose message says what needed the memory, how
+;;; much, what the device has, and what this process already holds on it.
 
 (module array-morphisms-device-array
 
@@ -58,7 +64,14 @@
    device-array-error device-array-error? device-array-error-kind
    device-array-error-function device-array-error-problems
    make-problem problem? problem-argument problem-kind problem-expected problem-found problem-history
-   problem-text)
+   problem-text
+
+   ;; device memory
+   device-memory-info device-bytes-text
+   device-out-of-memory-error device-out-of-memory-message device-out-of-memory?
+   device-out-of-memory-device device-out-of-memory-requested device-out-of-memory-purpose
+   device-out-of-memory-reason device-out-of-memory-total device-out-of-memory-free
+   device-out-of-memory-held-by device-out-of-memory-max-allocation)
 
   (import scheme
           (chicken base)
@@ -66,7 +79,7 @@
           (chicken condition)
           (chicken gc)
           (chicken string)
-          (only srfi-1 every)
+          (only srfi-1 every take drop)
           (only (scheme base) exact-integer?)
           srfi-4
           yasos
@@ -101,6 +114,17 @@
   (define-operation (device-storage-copy dev storage shape dtype))
   ;; Releases storage; it is not used afterwards.
   (define-operation (device-storage-release! dev storage) (void))
+  ;; What the device knows about its memory, as an alist, or #f for a
+  ;; device that keeps no account of it (the host).  The entries:
+  ;;   total            bytes of memory on the device in all
+  ;;   free             bytes free now, or #f when unknown
+  ;;   free-estimated?  #t when free is total less what this process holds,
+  ;;                    because the device cannot report what is free
+  ;;   held             bytes this process holds on the device
+  ;;   held-by          (owner . bytes) pairs, largest first; an owner is a
+  ;;                    phrase such as "device arrays" or "the plan 'step'"
+  ;;   max-allocation   the most bytes one buffer may have
+  (define-operation (device-memory-info dev) #f)
 
   (define-predicate host-device?)
 
@@ -452,5 +476,109 @@
   (define device-array-error-kind (condition-property-accessor 'device-array 'kind))
   (define device-array-error-function (condition-property-accessor 'device-array 'function))
   (define device-array-error-problems (condition-property-accessor 'device-array 'problems))
+
+;;; ================================================================
+  ;;; Device memory
+  ;;; ================================================================
+
+  (define (device-bytes-text n)
+    "The byte count N as a short phrase in binary units, such as
+     \"512 bytes\", \"12.5 MiB\" or \"95.6 GiB\"."
+    (define (one-decimal x) (number->string (/ (round (* x 10.0)) 10.0)))
+    (cond ((< n 1024) (sprintf "~a bytes" n))
+          ((< n (expt 1024 2)) (string-append (one-decimal (/ n 1024.0)) " KiB"))
+          ((< n (expt 1024 3)) (string-append (one-decimal (/ n (expt 1024.0 2))) " MiB"))
+          (else (string-append (one-decimal (/ n (expt 1024.0 3))) " GiB"))))
+
+  (define (memory-entry memory key)
+    (and memory (cond ((assq key memory) => cdr) (else #f))))
+
+  ;; The most owners a message names; the rest are summed.
+  (define owners-named 4)
+
+  (define (held-by-text held-by)
+    (let* ((named (if (> (length held-by) owners-named) (take held-by owners-named) held-by))
+           (rest (drop held-by (length named)))
+           (parts (map (lambda (e) (sprintf "~a ~a" (car e) (device-bytes-text (cdr e)))) named)))
+      (string-intersperse
+       (if (null? rest)
+           parts
+           (append parts (list (sprintf "~a other owner~a ~a" (length rest) (if (= 1 (length rest)) "" "s")
+                                        (device-bytes-text (apply + (map cdr rest)))))))
+       ", ")))
+
+  (define (device-out-of-memory-message device requested purpose reason memory #!optional (details #f))
+    "The message for a device DEVICE that cannot give REQUESTED bytes for
+     PURPOSE, a phrase such as \"a device array of f32 (768 81 512)\".
+     REASON is memory (the device has too little memory) or buffer-limit
+     (the request is larger than the device allows for one buffer).
+     MEMORY is the device's device-memory-info, or #f.  DETAILS, a
+     sentence or #f, follows the first sentence: what the memory is for,
+     say."
+    (let ((label (device-label device))
+          (total (memory-entry memory 'total))
+          (free (memory-entry memory 'free))
+          (estimated? (memory-entry memory 'free-estimated?))
+          (held (or (memory-entry memory 'held) 0))
+          (held-by (or (memory-entry memory 'held-by) '()))
+          (limit (memory-entry memory 'max-allocation)))
+      (case reason
+        ((buffer-limit)
+         (sprintf "The device ~a cannot hold ~a in one buffer: it needs ~a, and the device allows at most ~a per buffer.~a Use smaller arrays or batches."
+                  label purpose (device-bytes-text requested) (device-bytes-text (or limit 0))
+                  (if details (string-append " " details) "")))
+        (else
+         (string-append
+          (if total
+              (sprintf "The device ~a has too little memory for ~a: it needs ~a; the device has ~a in all and ~a~a free."
+                       label purpose (device-bytes-text requested) (device-bytes-text total)
+                       (if estimated? "about " "") (device-bytes-text (or free 0)))
+              (sprintf "The device ~a has too little memory for ~a, which needs ~a." label purpose
+                       (device-bytes-text requested)))
+          (if details (string-append " " details) "")
+          (if (positive? held)
+              (sprintf " This process already holds ~a on the device: ~a." (device-bytes-text held)
+                       (held-by-text held-by))
+              " This process holds no other memory on the device.")
+          ;; Memory neither free nor held by this process is used by the
+          ;; driver or by other processes; it is named when it is more than
+          ;; a twentieth of the device.
+          (if (and total free (not estimated?) (> (- total free held) (quotient total 20)))
+              (sprintf " The driver and other processes use ~a." (device-bytes-text (- total free held)))
+              "")
+          " Use smaller arrays or batches, or free the device arrays and functions you no longer need (device-array-free!, ssa-function-forget!).")))))
+
+  (define (device-out-of-memory-error who device requested purpose
+                                      #!key (reason 'memory) (memory (device-memory-info device))
+                                      (details #f) (conditions '()))
+    "Signals that DEVICE cannot give REQUESTED bytes for PURPOSE (see
+     device-out-of-memory-message), as a condition of kinds exn and
+     device-out-of-memory, composed with CONDITIONS, a list of further
+     conditions (a backend's own error, say), and with DETAILS, a sentence
+     or #f, after the message's first sentence.  WHO is the procedure that
+     signals it.  The properties are device, requested, purpose, reason,
+     and from MEMORY (the device's device-memory-info): total, free,
+     held-by and max-allocation, each #f when unknown."
+    (abort (apply make-composite-condition
+                  (make-property-condition
+                   'exn 'message (device-out-of-memory-message device requested purpose reason memory details)
+                   'location who 'arguments '())
+                  (make-property-condition
+                   'device-out-of-memory 'device device 'requested requested 'purpose purpose 'reason reason
+                   'total (memory-entry memory 'total) 'free (memory-entry memory 'free)
+                   'held-by (or (memory-entry memory 'held-by) '())
+                   'max-allocation (memory-entry memory 'max-allocation))
+                  conditions)))
+
+  (define device-out-of-memory? (condition-predicate 'device-out-of-memory))
+  (define device-out-of-memory-device (condition-property-accessor 'device-out-of-memory 'device))
+  (define device-out-of-memory-requested (condition-property-accessor 'device-out-of-memory 'requested))
+  (define device-out-of-memory-purpose (condition-property-accessor 'device-out-of-memory 'purpose))
+  (define device-out-of-memory-reason (condition-property-accessor 'device-out-of-memory 'reason))
+  (define device-out-of-memory-total (condition-property-accessor 'device-out-of-memory 'total))
+  (define device-out-of-memory-free (condition-property-accessor 'device-out-of-memory 'free))
+  (define device-out-of-memory-held-by (condition-property-accessor 'device-out-of-memory 'held-by))
+  (define device-out-of-memory-max-allocation
+    (condition-property-accessor 'device-out-of-memory 'max-allocation))
 
   ) ;; end module

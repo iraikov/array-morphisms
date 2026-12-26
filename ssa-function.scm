@@ -137,6 +137,7 @@
    ssa-function-call
    ssa-function-call/async
    ssa-function-prepare!
+   ssa-function-memory
    ssa-function-loop
    ssa-function-loop-function
    ssa-function-check-bindings
@@ -1352,6 +1353,27 @@
           (reset-context! ctx)
           (spec-trace-ms-set! spec (- (now-ms) t0))))
       (spec-stats spec)))
+
+  (define (ssa-function-memory f bindings #!key (observe '()))
+    "The memory the buffer pool of the specialization of F that a call
+     with BINDINGS would use needs, prepared as by ssa-function-prepare!
+     if it is not yet.  The trace is dry, so it takes seconds and commits
+     no memory however large the pool.  The pool holds the values the
+     program computes; the arguments' own arrays are not counted.  A
+     device plan allocates at most these buffers.  Use it to check that a
+     call fits a device before long work.  Returns an association list:
+     (bytes . b), the pool's size in bytes; (buffers . n), its buffer
+     count; (largest . l), the size in bytes of its largest buffer."
+    (parameterize ((dry-trace (or (dry-trace) #t)))
+      (ssa-function-prepare! f bindings observe: observe))
+    (let* ((d (ssa-function-specialization f bindings))
+           (pool (morphism-context-pool (cdr (assq 'context d))))
+           (sizes (vector->list (buffer-pool-sizes pool)))
+           (dtypes (vector->list (buffer-pool-dtypes pool)))
+           (bytes (map (lambda (n dt) (* n (dtype-size dt))) sizes dtypes)))
+      `((bytes . ,(apply + bytes))
+        (buffers . ,(length bytes))
+        (largest . ,(if (null? bytes) 0 (apply max bytes))))))
 
   (define (ssa-function-specializations f)
     "The argument signatures of F's specializations, most recently used

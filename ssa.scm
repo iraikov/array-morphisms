@@ -200,7 +200,8 @@
 ;;                   replay plan (see make-device-backend)
 (define-record-type ssa-program
   (%make-ssa-program constants morph-to-val bindings outputs n-params
-                     replay-plan trace-info output-specs fused? plan-notes device-plan)
+                     replay-plan trace-info output-specs fused? plan-notes device-plan
+                     device-plan-pending?)
   ssa-program?
   (constants    ssa-program-constants)
   (morph-to-val ssa-program-morph-to-val)
@@ -212,12 +213,16 @@
   (output-specs ssa-program-output-specs ssa-program-output-specs-set!)
   (fused?       ssa-program-fused? ssa-program-fused?-set!)
   (plan-notes   ssa-program-plan-notes ssa-program-plan-notes-set!)
-  (device-plan  ssa-program-device-plan ssa-program-device-plan-set!))
+  (device-plan  ssa-program-device-plan ssa-program-device-plan-set!)
+  ;; True from the replay plan's compile until the device backend's
+  ;; compile of it returns, so that a compile that signals (the device
+  ;; lacked the memory, say) is tried again by the next replay.
+  (device-plan-pending? ssa-program-device-plan-pending? ssa-program-device-plan-pending?-set!))
 
 (define (make-ssa-program constants morph-to-val bindings outputs n-params
                           replay-plan trace-info output-specs #!optional (fused? #f))
   (%make-ssa-program constants morph-to-val bindings outputs n-params
-                     replay-plan trace-info output-specs fused? '() #f))
+                     replay-plan trace-info output-specs fused? '() #f #f))
 
 
 ;;; ============================================================
@@ -3773,10 +3778,13 @@
        (unless (ssa-program-replay-plan prog)
          (ssa-program-replay-plan-set! prog (compile-replay-plan prog ctx))
          (ssa-program-trace-info-set! prog #f)
+         (ssa-program-device-plan-pending?-set! prog #t))
+       (when (ssa-program-device-plan-pending? prog)
          (let* ((b  (current-device-backend))
                 (dp (and b ((device-backend-compile b) prog (ssa-program-replay-plan prog)
                                                        (morphism-context-pool ctx)))))
-           (ssa-program-device-plan-set! prog (and dp (cons b dp)))))
+           (ssa-program-device-plan-set! prog (and dp (cons b dp)))
+           (ssa-program-device-plan-pending?-set! prog #f)))
        ;; Execute the pre-compiled plan directly
        (let* ((plan  (ssa-program-replay-plan prog))
               (pool  (morphism-context-pool ctx))

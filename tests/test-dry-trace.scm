@@ -324,6 +324,25 @@
             (cdr (assq 'trace (parameterize ((dry-trace #f))
                                 (ssa-function-prepare! (make) bindings)))))))
 
+  (test-group "ssa-function-memory"
+    (let* ((bindings (regression-bindings 'f64))
+           (f (make-ssa-function regression-build wrt: '(w b) scalar-output: 'loss))
+           (m (ssa-function-memory f bindings))
+           (stats (car (ssa-function-stats f)))
+           (memory (cdr (assq 'memory stats))))
+      (test "the bytes are the pool's" (cdr (assq 'bytes memory)) (cdr (assq 'bytes m)))
+      (test "the buffers are the pool's" (cdr (assq 'buffers memory)) (cdr (assq 'buffers m)))
+      (test-assert "the largest buffer is one of them"
+        (<= 0 (cdr (assq 'largest m)) (cdr (assq 'bytes m))))
+      (test-assert "the largest buffer is not empty" (> (cdr (assq 'largest m)) 0))
+      (test "it prepared the specialization dry" 'dry (cdr (assq 'trace stats)))
+      (test "no call has run" 0 (cdr (assq 'calls stats)))
+      (test "with dry-trace #f the estimate still traces dry" 'dry
+            (let ((g (make-ssa-function regression-build wrt: '(w b) scalar-output: 'loss)))
+              (parameterize ((dry-trace #f)) (ssa-function-memory g bindings))
+              (cdr (assq 'trace (car (ssa-function-stats g))))))
+      (test "asking again gives the same answer" m (ssa-function-memory f bindings))))
+
   (test-group "memory"
     ;; A dry trace over large arrays commits no memory for its buffers.
     (define (rss-kb)
