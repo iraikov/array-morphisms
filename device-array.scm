@@ -124,6 +124,11 @@
   ;;   held-by          (owner . bytes) pairs, largest first; an owner is a
   ;;                    phrase such as "device arrays" or "the plan 'step'"
   ;;   max-allocation   the most bytes one buffer may have
+  ;;   idle-release     #t when compiled functions for different shapes
+  ;;                    can take turns on the device: while one is idle it
+  ;;                    gives its memory up to make room for another, and
+  ;;                    takes it back on its next call; #f or absent when
+  ;;                    each keeps its memory
   (define-operation (device-memory-info dev) #f)
 
   (define-predicate host-device?)
