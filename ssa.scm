@@ -294,12 +294,14 @@
           (and ip (compute-index-fn? (cdr ip)))))))
 
 ;; The fusion policy of ssa-vjp and ssa-realize/ctx: #t (the default)
-;; fuses the bindings whose fusion is expected to be faster, all fuses
-;; every pair that may legally be fused, and #f runs no fusion pass.  Fusion does not change results,
-;; so a program run with all and with #f gives the same values, which
-;; tests use as an oracle.
+;; fuses the bindings whose fusion is expected to be faster, native also
+;; fuses the pairs some backend would run natively although it asks to
+;; have no fusion of their class made (see Segop fusion), all fuses every
+;; pair that may legally be fused, and #f runs no fusion pass.  Fusion
+;; does not change results, so a program run with all and with #f gives
+;; the same values, which tests use as an oracle.
 (define segop-fusion
-  (make-parameter #t (lambda (x) (cond ((eq? x 'all) 'all) (x #t) (else #f)))))
+  (make-parameter #t (lambda (x) (cond ((memq x '(all native)) x) (x #t) (else #f)))))
 
 ;;; ============================================================
 ;;; Segop fusion
@@ -341,6 +343,22 @@
 ;;; to be flat; other views are not).  The policy all (see segop-fusion)
 ;;; fuses every legal pair.
 ;;;
+;;; A backend's native query names the class of the fusion, and a backend
+;;; may ask to have only some classes made under the default policy, as a
+;;; code generator that compiles any element-wise map may leave map
+;;; fusions to a catalogue.  The policy native also asks the query with no
+;;; class, and fuses a pair when some backend would run it natively
+;;; either way.
+;;;
+;;; A part of a program may have a fusion policy of its own, kept in the
+;;; meta of each of its bindings under fusion-policy (see
+;;; ssa-program-extend): all or native, as above, for the pairs of the
+;;; part.  The part's
+;;; policy applies only to a pair whose bindings all carry it, and only
+;;; adds fusions: a pair that the policy in effect would fuse is fused
+;;; either way.  A fused binding carries the policy of its members when
+;;; they all carry the same one.
+;;;
 ;;; The driver visits the bindings from last to first and fuses into each
 ;;; consumer until nothing more fuses, so a chain collapses in one visit.
 ;;; Each round fuses maps into maps first, then fuses with reductions, then
@@ -367,7 +385,8 @@
    last round still fused and the round bound stopped the pass); kept,
    horizontal and dead-outputs (the fusions that kept a producer as a
    second output, the horizontal fusions, and the outputs removed for
-   having no uses); classes, an alist from fusion class (see segop
+   having no uses); part-fusions, the fusions whose bindings all belong
+   to a part with a fusion policy of its own; classes, an alist from fusion class (see segop
    templates) to the number of fusions of that class made; candidates, the bodies of the fused seg-maps made, each a list
    (canonical-body dtype count elements): how many bindings have that
    body and dtype, and their total number of elements; red-candidates,
@@ -643,15 +662,38 @@
      (fusion-template-nred tpl)
      class)))
 
-(define (fusion-profitable? f vtab flat? class)
-  "True when making fused binding f, a fusion of the given class (see
-   segop templates), should be done under the current policy: always
-   under all; under the default policy when some segop backend would run
-   f natively (see segop-native?).  A fused segop that no backend runs
-   natively would run on the host executors, which are slower than the
-   separate bindings' (see above)."
-  (or (eq? (segop-fusion) 'all)
-      (and (segop-native? (fused-binding-query f vtab flat? class)) #t)))
+(define (binding-fusion-policy b)
+  "The fusion policy of the part of the program binding b belongs to
+   (all or native), or #f."
+  (let ((e (assq 'fusion-policy (ssa-binding-meta b)))) (and e (cdr e))))
+
+(define (members-fusion-policy members)
+  "The fusion policy that every binding of the list members carries, or
+   #f when one carries none or they differ."
+  (let ((p (binding-fusion-policy (car members))))
+    (and p (every (lambda (b) (eq? (binding-fusion-policy b) p)) (cdr members)) p)))
+
+(define (policy-fuses? policy f vtab flat? class)
+  "True when fusion policy policy (see segop-fusion) makes fused binding
+   f, a fusion of the given class: all always; #t when some segop backend
+   would run f natively (see segop-native?), since a fused segop that no
+   backend runs natively would run on the host executors, slower than the
+   separate bindings (see above); native also when some backend would run
+   f natively under a query that names no class; #f never."
+  (case policy
+    ((all) #t)
+    ((#f) #f)
+    (else (or (and (segop-native? (fused-binding-query f vtab flat? class)) #t)
+              (and (eq? policy 'native) (segop-native? (fused-binding-query f vtab flat? #f)) #t)))))
+
+(define (fusion-profitable? f vtab flat? class members)
+  "True when fused binding f, a fusion of the given class (see segop
+   templates) of the bindings members, should be made: when the policy in
+   effect makes it, or when members all belong to a part with a fusion
+   policy of its own and that policy makes it."
+  (or (policy-fuses? (segop-fusion) f vtab flat? class)
+      (let ((p (members-fusion-policy members)))
+        (and p (policy-fuses? p f vtab flat? class)))))
 
 ;; ins without repeated values, in order of first occurrence.
 (define (distinct-values ins)
@@ -1057,7 +1099,12 @@
     ;; of their inputs.
     (define (commit-at! olds f at)
       (let ((names (map ssa-binding-name olds))
-            (keep  (map fused-out-name (fused-binding-outs f))))
+            (keep  (map fused-out-name (fused-binding-outs f)))
+            (policy (members-fusion-policy olds)))
+        ;; f is a new binding: it takes the part's policy of its members.
+        (when (and policy (not (binding-fusion-policy f)))
+          (ssa-binding-meta-set! f (cons (cons 'fusion-policy policy) (ssa-binding-meta f)))
+          (when (pair? (cdr olds)) (set! part-count (+ part-count 1))))
         (for-each (lambda (v)
                     (when (ssa-binding-ref? v)
                       (let ((id (ssa-value-id v)))
@@ -1102,7 +1149,7 @@
       (cond ((can-fuse? uses p c k)
              (let ((f (fuse-into p c k vtab)))
                (cond ((not (fused-result-legal? f vtab)) (miss! 'size-cap))
-                     ((fusion-profitable? f vtab flat? 'map))
+                     ((fusion-profitable? f vtab flat? 'map (list p c)))
                      ((every (lambda (v) (equal? (car (hash-table-ref vtab (ssa-value-id v)))
                                                  (ssa-binding-shape f)))
                              (ssa-binding-inputs f))
@@ -1122,6 +1169,8 @@
     ;; Counts of the fusions that keep a producer, of horizontal fusions
     ;; and of the outputs removed.
     (define kept-count 0)
+    ;; Fusions within a part that has a fusion policy of its own.
+    (define part-count 0)
     (define horizontal-count 0)
     ;; class -> number of fusions made, over all rounds
     (define class-counts '())
@@ -1167,7 +1216,7 @@
                    (begin (miss! 'placement) #f)
                    (let ((f (fuse-into p c k vtab #t)))
                      (cond ((not (fused-result-legal? f vtab)) (miss! 'size-cap) #f)
-                           ((not (fusion-profitable? f vtab flat? 'kept)) (miss! 'not-native) #f)
+                           ((not (fusion-profitable? f vtab flat? 'kept (list p c))) (miss! 'not-native) #f)
                            (else (commit-at! (list p c) f at)
                                  (set! kept-count (+ kept-count 1))
                                  (count-class! 'kept)
@@ -1183,7 +1232,7 @@
                           (or (and (can-fuse? uses p c k)
                                    (let ((f (fuse-into p c k vtab)))
                                      (and (fused-result-legal? f vtab)
-                                          (fusion-profitable? f vtab flat? 'map)
+                                          (fusion-profitable? f vtab flat? 'map (list p c))
                                           (begin (commit! p c f) (count-class! 'map) #t))))
                               (begin (note-missed! p c k) #f))))
                    (loop (cdr vs) (+ k 1)))))))
@@ -1252,7 +1301,7 @@
                                 (let ((f (fuse-siblings s1 s2 vtab)))
                                   (cond ((> (length (ssa-binding-inputs f)) fusion-max-inputs)
                                          (miss! 'size-cap) #f)
-                                        ((not (fusion-profitable? f vtab flat? 'horizontal)) (miss! 'not-native) #f)
+                                        ((not (fusion-profitable? f vtab flat? 'horizontal (list s1 s2))) (miss! 'not-native) #f)
                                         (else (commit-at! (list s1 s2) f at)
                                               (set! horizontal-count (+ horizontal-count 1))
                                               (count-class! 'horizontal)
@@ -1286,7 +1335,7 @@
         (try-commit-class! olds f at class)))
     (define (try-commit-class! olds f at class)
       (cond ((not (fused-reduction-legal? f)) (miss! 'size-cap) #f)
-            ((not (fusion-profitable? f vtab flat? class)) (miss! 'not-native) #f)
+            ((not (fusion-profitable? f vtab flat? class olds)) (miss! 'not-native) #f)
             (else (commit-at! olds f at) (count-class! class) #t)))
 
     ;; Fuses a map producer into the reduction at position i; true if it
@@ -1433,6 +1482,7 @@
             (set! *fusion-pass-stats*
                   `((rounds . ,r) (fusions . ,total) (bound-reached? . ,(> fused 0))
                     (kept . ,kept-count) (horizontal . ,horizontal-count) (dead-outputs . ,dead-count)
+                    (part-fusions . ,part-count)
                     (classes . ,(reverse class-counts))
                     (candidates . ,(fusion-candidates (filter (lambda (b) b) (vector->list bv))))
                     (red-candidates . ,(fusion-red-candidates (filter (lambda (b) b) (vector->list bv))))
@@ -1593,7 +1643,7 @@
     (make-ssa-program constants (env-builder-env visited-eb)
                       (reverse (stack->list bindings-stack)) root-vals 0 #f #f #f)))
 
-(define (ssa-program-extend prog roots stand-ins outputs)
+(define (ssa-program-extend prog roots stand-ins outputs #!optional (fusion #t))
   "A program that computes what PROG computes and then the morph-variables
    ROOTS, which may read the values of PROG.
 
@@ -1605,17 +1655,29 @@
    Its outputs are the ssa-values OUTPUTS followed by the values of ROOTS,
    and its bindings are PROG's followed by the new ones.  PROG must have no
    fused bindings and must not have been realized; the new program is
-   fused at its first trace, under the fusion policy then in effect."
+   fused at its first trace, under the fusion policy then in effect.
+
+   FUSION is the fusion policy of the new bindings, the part that
+   computes ROOTS (see Segop fusion): #t (the default) gives them none of
+   their own, all and native give them that policy, which adds to the
+   policy in effect at the first trace for pairs within the part."
   (when (any fused-binding? (ssa-program-bindings prog))
     (error "ssa-program-extend: the program has fused bindings"))
+  (unless (memq fusion '(#t all native))
+    (error 'ssa-program-extend "the fusion policy must be #t, all or native" fusion))
   (let* ((constants (ssa-program-constants prog))
          (visited-eb (make-env-builder (ssa-program-morph-to-val prog)))
          (bindings-stack (make-stack)))
     (for-each (lambda (s) (env-builder-extend! visited-eb (morph-stable-id (car s)) (cdr s)))
               stand-ins)
-    (let ((root-vals (compile-morphisms! constants visited-eb bindings-stack roots)))
+    (let* ((root-vals (compile-morphisms! constants visited-eb bindings-stack roots))
+           (new (reverse (stack->list bindings-stack))))
+      (unless (eq? fusion #t)
+        (for-each (lambda (b)
+                    (ssa-binding-meta-set! b (cons (cons 'fusion-policy fusion) (ssa-binding-meta b))))
+                  new))
       (make-ssa-program constants (env-builder-env visited-eb)
-                        (append (ssa-program-bindings prog) (reverse (stack->list bindings-stack)))
+                        (append (ssa-program-bindings prog) new)
                         (append outputs root-vals)
                         (ssa-program-n-params prog) #f #f #f))))
 
@@ -3681,9 +3743,11 @@
    A program to which the fusion policy has not been applied yet (a
    forward program from morphism-to-ssa) is fused at its first trace,
    under the policy and the backends in effect then; its bindings are
-   replaced by the fused ones."
+   replaced by the fused ones.  A program with a part that has a fusion
+   policy of its own (see ssa-program-extend) is fused even when the
+   policy in effect is #f, so that the part's policy applies."
   (when (and (eq? (context-mode ctx) 'trace) (not (ssa-program-fused? prog)))
-    (when (segop-fusion)
+    (when (or (segop-fusion) (any binding-fusion-policy (ssa-program-bindings prog)))
       (ssa-program-bindings-set! prog (ssa-program-bindings (ssa-segop-fusion-pass prog))))
     (ssa-program-fused?-set! prog #t))
   (let* ((mode        (context-mode ctx))

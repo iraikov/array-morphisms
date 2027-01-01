@@ -18,7 +18,8 @@
         (prefix array-morphisms-grad am:)
         array-morphisms-ssa
         array-morphisms-lift
-        array-morphisms-function)
+        array-morphisms-function
+        (only array-morphisms-segop make-segop-backend segop-backends segop-template-class))
 
 ;;;; ============================================================
 ;;;; Helpers
@@ -682,5 +683,71 @@
       (fails-with? "no update: is given" (lambda () (make-ssa-function build update-arguments: '(lr)))))
     (test-assert "a loop with until: refuses a function with an update"
       (fails-with? "without its update" (lambda () (ssa-function-loop-function fused 'w-new))))))
+
+(test-group "SSA functions: the fusion policy of the update's part"
+
+  ;; A loss whose forward and backward parts have element-wise chains,
+  ;; and an update that is a chain of three maps over w: the part that
+  ;; update: adds.
+  (let* ((x (arr (seq 8 0.5 0.1) '(8)))
+         (w0 (arr (seq 8 0.3 -0.2) '(8)))
+         (decay (arr (list-tabulate 8 (lambda (i) 0.999)) '(8)))
+         (lr (arr '(0.05) '(1)))
+         (build (lambda (args)
+                  (let* ((y (am:var* (arg args 'x) (arg args 'w)))
+                         (z (am:var+ (am:var-tanh y) (arg args 'x))))
+                    `((loss . ,(am:var-mean (am:var* z z)))))))
+         (update (lambda (args grads)
+                   (let* ((step (morph* (am:var-value (arg args 'lr)) (am:var-value (arg grads 'w))))
+                          (moved (morph- (am:var-value (arg args 'w)) step)))
+                     `((w-new . ,(morph* moved (am:var-value (arg args 'decay))))))))
+         (make (lambda (policy)
+                 (make-ssa-function build wrt: '(w) scalar-output: 'loss name: 'policy-test
+                                    update: update update-arguments: '(lr decay)
+                                    donate: '((w-new . w)) update-fusion: policy)))
+         ;; Calls a fresh function with the given part policy once and
+         ;; returns the new w, the loss and the fusion statistics of its
+         ;; first trace.
+         (run (lambda (policy)
+                (let-values (((o g) (ssa-function-call (make policy)
+                                                       `((x . ,x) (w . ,(device-put w0 (host-device)))
+                                                         (lr . ,lr) (decay . ,decay)))))
+                  (list (to-list (device-get (arg o 'w-new))) (out o 'loss) (ssa-fusion-pass-stats)))))
+         (stat (lambda (r key) (cdr (assq key (caddr r)))))
+         ;; A stand-in code generator: it would run any fused map natively,
+         ;; but asks the default policy to make no fusion of any class.
+         (stand-in (make-segop-backend 'stand-in-codegen (lambda (s) #f) kind: 'codegen
+                                       native?: (lambda (tpl) (not (segop-template-class tpl))))))
+    (let ((plain (run #t)) (all (run 'all)))
+      (test "without a part policy and without native backends, nothing is fused" 0 (stat plain 'fusions))
+      (test-assert "the policy all fuses within the update's part" (> (stat all 'part-fusions) 0))
+      (test "and only there" (stat all 'part-fusions) (stat all 'fusions))
+      (test "the fused update gives the same parameter bit for bit" (car plain) (car all))
+      (test "and the same loss" (cadr plain) (cadr all)))
+    (test "native without a backend that answers fuses nothing" 0 (stat (run 'native) 'fusions))
+    (parameterize ((segop-backends (cons stand-in (segop-backends))))
+      (let ((plain (run #t)) (native (run 'native)))
+        (test "a backend that runs fused maps but asks for no class: the default policy fuses nothing"
+              0 (stat plain 'fusions))
+        (test-assert "native fuses within the update's part" (> (stat native 'part-fusions) 0))
+        (test "and only there" (stat native 'part-fusions) (stat native 'fusions))
+        (test "with the same parameter bit for bit" (car plain) (car native))
+        (let ((whole (parameterize ((segop-fusion 'native)) (run #t))))
+          (test-assert "the policy native for the whole program fuses outside the part too"
+            (and (> (stat whole 'fusions) 0) (= 0 (stat whole 'part-fusions))))
+          (test "with the same parameter bit for bit" (car plain) (car whole)))))
+    (parameterize ((segop-fusion #f))
+      (let ((r (run 'all)))
+        (test-assert "under the policy #f the part's own policy still fuses the part"
+          (and (> (stat r 'part-fusions) 0) (= (stat r 'part-fusions) (stat r 'fusions))))))
+    (parameterize ((segop-fusion 'all))
+      (let ((outer (run #t)) (both (run 'native)))
+        (test-assert "under the policy all the rest of the program fuses too" (> (stat outer 'fusions) (stat outer 'part-fusions)))
+        (test "and a part policy changes no fusion" (stat outer 'fusions) (stat both 'fusions))))
+    (test-assert "update-fusion must be #t, all or native"
+      (fails-with? "update-fusion must be" (lambda () (make #f))))
+    (test-assert "ssa-program-extend checks its policy"
+      (fails-with? "the fusion policy must be"
+                   (lambda () (ssa-program-extend (morphism-to-ssa (am:make-var x #f)) (list x) '() '() 'some))))))
 
 (test-exit)

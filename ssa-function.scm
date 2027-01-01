@@ -184,7 +184,7 @@
   (define-record-type ssa-function
     (%make-ssa-function name build wrt scalar-output cotangents max-specializations context
                         trace-with-arguments? specs donate observe calls loop-fns
-                        update update-arguments)
+                        update update-arguments update-fusion)
     ssa-function?
     (name ssa-function-name)
     (build ssa-function-build)
@@ -200,7 +200,8 @@
     (calls ssa-function-calls ssa-function-calls-set!)   ; calls so far
     (loop-fns ssa-function-loop-fns ssa-function-loop-fns-set!)  ; ((until . frozen function) ...)
     (update ssa-function-update)           ; procedure or #f
-    (update-arguments ssa-function-update-arguments))  ; names only the update reads
+    (update-arguments ssa-function-update-arguments)  ; names only the update reads
+    (update-fusion ssa-function-update-fusion))   ; fusion policy of the update's part
 
   ;; One compiled specialization.
   ;;   key        ((name shape dtype) ...) sorted by name
@@ -243,7 +244,7 @@
                              (max-specializations #f) (context #f)
                              (trace-with-arguments? #f) (name 'ssa-function)
                              (donate '()) (observe '()) (update #f) (update-arguments '())
-                             (loss #f))
+                             (update-fusion 'native) (loss #f))
     "A compiled function whose expression BUILD makes from its arguments.
 
      BUILD is a procedure of one argument, an association list from
@@ -286,7 +287,14 @@
      UPDATE reads: BUILD does not receive them, and a function traced on
      its arguments may bind them to device arrays on another device.  The
      gradients then stay inside the program: a call returns no
-     gradients.  The outputs of UPDATE may be donated like any other."
+     gradients.  The outputs of UPDATE may be donated like any other.
+
+     UPDATE-FUSION is the fusion policy of the part of the program that
+     UPDATE adds (see ssa-program-extend), which adds to the policy in
+     effect for pairs within that part: native (the default) fuses them
+     when some segop backend would run the fused segop natively, such as
+     a code generator that compiles any element-wise map; all fuses every
+     legal pair; #t gives the part no policy of its own."
     (let ((wrt? (cond ((procedure? wrt) wrt)
                       ((list? wrt) (lambda (n) (and (memq n wrt) #t)))
                       (else (error 'make-ssa-function "wrt must be a list or a predicate" wrt)))))
@@ -311,6 +319,8 @@
         (error 'make-ssa-function "update-arguments must be a list of argument names" update-arguments))
       (when (and (pair? update-arguments) (not update))
         (error 'make-ssa-function "update-arguments: names arguments of an update, but no update: is given"))
+      (unless (memq update-fusion '(#t all native))
+        (error 'make-ssa-function "update-fusion must be #t, all or native" update-fusion))
       (for-each (lambda (o)
                   (when (or (eq? o scalar-output) (and (list? cotangents) (memq o cotangents)))
                     (error 'make-ssa-function
@@ -319,7 +329,8 @@
                     (error 'make-ssa-function (sprintf "observed output ~a cannot be donated" o))))
                 observe)
       (%make-ssa-function name build wrt? scalar-output cotangents max-specializations context
-                          trace-with-arguments? '() donate observe 0 '() update update-arguments)))
+                          trace-with-arguments? '() donate observe 0 '() update update-arguments
+                          update-fusion)))
 
   ;;; ================================================================
   ;;; Helpers
@@ -560,7 +571,7 @@
            (_ (begin (check-declared-names f (map car all-outs) (map car key))
                      (check-donations f all-outs key)))
            (kept (map (lambda (o) (list-ref prog-outs (cdr o))) outputs))
-           (new (ssa-program-extend program (map cdr ups) stand-ins kept))
+           (new (ssa-program-extend program (map cdr ups) stand-ins kept (ssa-function-update-fusion f)))
            (arg-cids (map (lambda (p)
                             (let ((v (ssa-constant-id new (cdr p))))
                               (cons (car p) (and v (ssa-value-id v)))))
