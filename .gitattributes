@@ -1,0 +1,4 @@
+# GitHub Linguist: .scm is shared by Scheme and Tree-sitter Query.
+# Every .scm file in this repository is CHICKEN Scheme.
+*.scm linguist-language=Scheme
+*.egg linguist-language=Scheme
