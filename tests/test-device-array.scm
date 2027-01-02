@@ -203,7 +203,82 @@
   (test-assert "a donated output that is not an output is refused"
                (error-of (lambda () (ssa-function-call (make-f donate: '((q . x))) `((x . ,x0) (w . ,w0))))))
   (test-assert "an output donated to two arguments is refused when the function is made"
-               (error-of (lambda () (make-f donate: '((z . x) (z . w)))))))
+               (error-of (lambda () (make-f donate: '((z . x) (z . w))))))
+  ;; On the host device, a donated output takes over the memory it was
+  ;; computed in, and the donated argument's memory takes its place.
+  (let* ((warnings '())
+         (donation (lambda (f) (cdr (assq 'donation (car (ssa-function-stats f))))))
+         (copied (lambda (f) (cdr (assq 'copied (donation f)))))
+         (moved (lambda (f) (cdr (assq 'moved (donation f)))))
+         (call (lambda (f bindings) (let-values (((o g) (ssa-function-call f bindings))) o)))
+         (plus (lambda (k) (map (lambda (v) (+ v k)) (da-list x0)))))
+    (parameterize ((ssa-function-warning-handler (lambda (f m) (set! warnings (cons m warnings)))))
+      (let* ((f (make-f donate: '((z . x))))
+             (w (device-put w0 (host-device)))
+             ;; Each call's z, read before the next call consumes it.
+             (zs (let loop ((x (device-put x0 (host-device))) (k 0) (acc '()))
+                   (if (= k 3)
+                       (reverse acc)
+                       (let ((z (cdr (assq 'z (call f `((x . ,x) (w . ,w)))))))
+                         (loop z (+ k 1) (cons (value-list z) acc)))))))
+        (test "threaded donated outputs on the host device have the right values"
+              (list (plus 1.0) (plus 2.0) (plus 3.0)) (begin zs))
+        (test "after the first call, each call moves the donated output" 2 (moved f))
+        (test "only the first call, which traces, copies it" '((first-call . 1)) (copied f))
+        (test-assert "moving warns about nothing" (null? warnings)))
+      ;; An output moved by one call keeps its values while later calls
+      ;; compute into the memory of the arrays donated to them.
+      (let* ((f (make-f donate: '((z . x))))
+             (w (device-put w0 (host-device)))
+             (outs (map (lambda (k) (cdr (assq 'z (call f `((x . ,(device-put x0 (host-device))) (w . ,w))))))
+                        (iota 4)))
+             (z2 (cadr outs)))
+        (test "four calls, each with an array of its own: three moved after the first" 3 (moved f))
+        (test "an output moved by an earlier call keeps its values" (plus 1.0) (value-list z2))
+        (let ((z5 (cdr (assq 'z (call f `((x . ,(list-ref outs 3)) (w . ,w)))))))
+          (test "and so do the later ones, one of them donated again"
+                (list (plus 1.0) (plus 1.0) (plus 2.0))
+                (map value-list (list z2 (caddr outs) z5)))))
+      ;; A donated output that is the argument returned as it is.
+      (let* ((f (make-ssa-function (lambda (args) `((z . ,(cdr (assq 'x args)))))
+                                   donate: '((z . x)) name: 'pass))
+             (o1 (call f `((x . ,(device-put x0 (host-device))))))
+             (o2 (call f `((x . ,(cdr (assq 'z o1))))))
+             (o3 (call f `((x . ,(cdr (assq 'z o2)))))))
+        (test "an argument returned as it is has its values" (da-list x0) (value-list (cdr (assq 'z o3))))
+        (test "it is copied, for the reason not-in-pool after the first call"
+              '((first-call . 1) (not-in-pool . 2)) (copied f))
+        (test "with one warning" 1 (length warnings))
+        (test-assert "which names the function, the output and the argument, in plain words"
+                     (let ((m (car warnings)))
+                       (and (plain-message? m)
+                            (substring-index "pass: output z is donated to argument x" m)
+                            (substring-index "returned as it is" m)))))
+      ;; Two outputs with the same values, one of them donated.
+      (set! warnings '())
+      (let* ((f (make-ssa-function
+                 (lambda (args)
+                   (let ((z (am:var+ (cdr (assq 'x args)) (am:make-var (da-arr '(1 1 1 1 1 1) '(2 3)) #f))))
+                     `((z . ,z) (same . ,z))))
+                 donate: '((z . x)) name: 'twice))
+             (o1 (call f `((x . ,(device-put x0 (host-device))))))
+             (o2 (call f `((x . ,(cdr (assq 'z o1)))))))
+        (test "an output that has the values of another has the right values"
+              (list (plus 2.0) (plus 2.0))
+              (list (value-list (cdr (assq 'z o2))) (value-list (cdr (assq 'same o2)))))
+        (test "it is copied, for the reason shared" '((first-call . 1) (shared . 1)) (copied f))
+        (test-assert "with a warning that says why"
+                     (and (= 1 (length warnings))
+                          (plain-message? (car warnings))
+                          (substring-index "another output or gradient" (car warnings)))))
+      ;; A host array bound to the donated argument: the caller's choice.
+      (set! warnings '())
+      (let* ((f (make-f donate: '((z . x))))
+             (o1 (call f `((x . ,x0) (w . ,w0))))
+             (o2 (call f `((x . ,x0) (w . ,w0)))))
+        (test "a host array bound to a donated argument gives a copy" (plus 1.0) (value-list (cdr (assq 'z o2))))
+        (test "counted as host-argument" '((host-argument . 2)) (copied f))
+        (test-assert "with no warning" (null? warnings))))))
 
 (test-group "observed outputs"
   (let* ((f (make-ssa-function
@@ -298,6 +373,16 @@
       (test-assert "the outputs' history names the loop"
                    (substring-index "output x of a loop of step after 5 iterations" (device-array-describe (cdr (assq 'x o)))))
       (test-assert "and a completion" (ready? c))
+      ;; done is computed in memory larger than its one element: it is
+      ;; copied, either once at that memory's size and moved afterwards
+      ;; (size), or at each call (larger-memory), and never warned about.
+      (let* ((d (cdr (assq 'donation (car (ssa-function-stats (ssa-function-loop-function step 'done))))))
+             (copied (cdr (assq 'copied d))))
+        (test-assert "a donated output in larger memory is copied for the reason size or larger-memory"
+                     (and (every (lambda (e) (memq (car e) '(host-argument first-call size larger-memory))) copied)
+                          (<= (cdr (or (assq 'size copied) '(size . 0))) 1)))
+        (test-assert "the other donated outputs move" (>= (cdr (assq 'moved d)) (* 2 4)))))
+    (let-values (((o c) (ssa-function-loop step start until: 'done max-steps: 100 fetch: '(t))))
       (let-values (((o2 c2) (ssa-function-loop step `((x . ,(cdr (assq 'x o))) (t . ,(da-arr '(5) '(1)))
                                                       (done . ,(cdr (assq 'done o))) (stop . ,(da-arr '(5) '(1))))
                                                until: 'done max-steps: 100)))

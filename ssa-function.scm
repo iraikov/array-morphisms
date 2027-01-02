@@ -147,6 +147,7 @@
    ssa-function-stats
    ssa-function-forget!
    ssa-function-plan-summary
+   ssa-function-warning-handler
    dry-trace)
 
   (import scheme
@@ -184,7 +185,7 @@
   (define-record-type ssa-function
     (%make-ssa-function name build wrt scalar-output cotangents max-specializations context
                         trace-with-arguments? specs donate observe calls loop-fns
-                        update update-arguments update-fusion)
+                        update update-arguments update-fusion donation-warned)
     ssa-function?
     (name ssa-function-name)
     (build ssa-function-build)
@@ -201,7 +202,9 @@
     (loop-fns ssa-function-loop-fns ssa-function-loop-fns-set!)  ; ((until . frozen function) ...)
     (update ssa-function-update)           ; procedure or #f
     (update-arguments ssa-function-update-arguments)  ; names only the update reads
-    (update-fusion ssa-function-update-fusion))   ; fusion policy of the update's part
+    (update-fusion ssa-function-update-fusion)   ; fusion policy of the update's part
+    ;; donated outputs already warned about (see warn-donation-copy!)
+    (donation-warned ssa-function-donation-warned ssa-function-donation-warned-set!))
 
   ;; One compiled specialization.
   ;;   key        ((name shape dtype) ...) sorted by name
@@ -216,9 +219,14 @@
   ;;   staging    hash table name -> row-major array used to copy
   ;;              arguments that cannot be bound in place
   ;;   observed   the observed outputs this specialization computes
+  ;;   donation   #(moved ((reason . count) ...) ((output . bytes) ...)):
+  ;;              on the host device, how many donated outputs took over
+  ;;              their buffers, how many were copied, by reason (see
+  ;;              donation-move), and for each output moved, the bytes its
+  ;;              memory holds beyond its elements
   (define-record-type ssa-specialization
     (%make-specialization key wrt-names program ctx arg-cids seed-cids outputs grads staging
-                          calls build-ms trace-ms first-replay-ms observed trace)
+                          calls build-ms trace-ms first-replay-ms observed trace donation)
     ssa-specialization?
     (key spec-key)
     (wrt-names spec-wrt-names)
@@ -234,7 +242,8 @@
     (trace-ms spec-trace-ms spec-trace-ms-set!)
     (first-replay-ms spec-first-replay-ms spec-first-replay-ms-set!)
     (observed spec-observed)
-    (trace spec-trace spec-trace-set!))
+    (trace spec-trace spec-trace-set!)
+    (donation spec-donation spec-donation-set!))
 
   ;;; ================================================================
   ;;; Construction
@@ -330,7 +339,7 @@
                 observe)
       (%make-ssa-function name build wrt? scalar-output cotangents max-specializations context
                           trace-with-arguments? '() donate observe 0 '() update update-arguments
-                          update-fusion)))
+                          update-fusion '())))
 
   ;;; ================================================================
   ;;; Helpers
@@ -534,7 +543,7 @@
           (%make-specialization key wrt-names program
                                 (or (ssa-function-context f) (make-morphism-context))
                                 arg-cids seed-cids outputs grads (make-hash-table) 0
-                                (- (now-ms) t0) #f #f observed #f)))))
+                                (- (now-ms) t0) #f #f observed #f (vector 0 '() '()))))))
 
   (define (with-update f key placeholders arg-vars outs program outputs grads)
     ;; PROGRAM extended with the outputs of F's update, which reads the
@@ -764,6 +773,143 @@
       dev))
 
   ;;; ================================================================
+  ;;; Donated outputs on the host device
+  ;;; ================================================================
+
+  ;; On the host device, the storage of a device array is a host array of
+  ;; its own, and a call computes its outputs into the buffers of the
+  ;; specialization's pool, which the next call writes again.  A kept
+  ;; output is therefore copied out of its buffer.  A donated output need
+  ;; not be: it takes over the buffer it was computed in, and the storage
+  ;; of the device array donated to it, which the call consumes, takes the
+  ;; buffer's place in the pool.  The replay looks its buffers up in the
+  ;; pool at every call, so it then writes that storage instead.
+
+  ;; The procedure (f message) that receives warnings about calls of the
+  ;; compiled function f, message being a string in the caller's names;
+  ;; by default it writes them to the current error port.
+  (define ssa-function-warning-handler
+    (make-parameter
+     (lambda (f message)
+       (let ((port (current-error-port)))
+         (display "Warning: " port)
+         (display message port)
+         (newline port)))
+     (lambda (h)
+       (unless (procedure? h)
+         (error 'ssa-function-warning-handler "the warning handler must be a procedure of two arguments" h))
+       h)))
+
+  ;; The number of elements of the typed vector v, or #f for another object.
+  (define (typed-length v)
+    (cond ((f32vector? v) (f32vector-length v))
+          ((f64vector? v) (f64vector-length v))
+          ((s32vector? v) (s32vector-length v))
+          ((s64vector? v) (s64vector-length v))
+          ((u32vector? v) (u32vector-length v))
+          ((u64vector? v) (u64vector-length v))
+          (else #f)))
+
+  ;; The slot of pool whose buffer is the vector data, or #f.
+  (define (buffer-slot pool data)
+    (let ((buffers (buffer-pool-buffers pool)))
+      (let loop ((i 0))
+        (cond ((= i (vector-length buffers)) #f)
+              ((eq? (vector-ref buffers i) data) i)
+              (else (loop (+ i 1)))))))
+
+  ;; A row-major array of shape and dtype over the typed vector data, which
+  ;; may have more elements than the array: the storage of a device array
+  ;; on the host device.
+  (define (storage-over data shape dtype)
+    (concrete-array data shape (compute-strides shape) 0 dtype -1 -1))
+
+  ;; Whether donated output m, at position pos of the call's results, can
+  ;; take over its buffer.  Returns three values: the pool slot of its
+  ;; buffer, the data of the donated argument's storage and #f; or #f, the
+  ;; reason it is copied instead, and for the reason size the number of
+  ;; elements of its buffer.  The reasons:
+  ;;   host-argument  the argument is bound to a host array, not a device array
+  ;;   first-call     the call traced the program, so m is not in the pool yet
+  ;;   not-in-pool    m is not a buffer of the pool (an argument or a
+  ;;                  constant returned as it is, or a view of one)
+  ;;   size           the buffer and the argument's storage differ in size;
+  ;;                  a buffer may be larger than the array in it.  The
+  ;;                  caller copies the output at the buffer's size when
+  ;;                  the buffer has at most twice its elements, so that
+  ;;                  the next call moves it, and otherwise at its own
+  ;;                  size at every call (counted as larger-memory)
+  ;;   shared         another output or gradient has m's values or the
+  ;;                  argument's, or the argument's storage moved already
+  ;;                  in this call
+  ;; positions lists the result position of every output and gradient;
+  ;; moved the storage data already moved in this call.
+  (define (donation-move spec bindings argument pos m results positions first-call? moved)
+    (let* ((b (assq argument bindings))
+           (da (and b (cdr b)))
+           (pool (morphism-context-pool (spec-ctx spec)))
+           (data (and (concrete-row-major? m) (array-data m)))
+           (slot (and data pool (buffer-slot pool data))))
+      (cond
+       ((not (and (device-array? da) (device-array-live? da))) (values #f 'host-argument #f))
+       ((not slot) (values #f (if first-call? 'first-call 'not-in-pool) #f))
+       (else
+        (let* ((s (device-array-storage da))
+               (s-data (array-data s))
+               (n (vector-ref (buffer-pool-sizes pool) slot))
+               (same? (lambda (v d) (and (array-morphism? v) (eq? (array-data v) d)))))
+          (cond
+           ((not (and (concrete-row-major? s)
+                      (eq? (morph-dtype s) (morph-dtype m))
+                      (eqv? (typed-length s-data) n)))
+            (values #f 'size n))
+           ((or (memq s-data moved)
+                (> (length (filter (lambda (p) (= p pos)) positions)) 1)
+                (let loop ((j 0))
+                  (and (< j (vector-length results))
+                       (or (and (not (= j pos))
+                                (let ((v (vector-ref results j)))
+                                  (or (same? v data) (same? v s-data))))
+                           (loop (+ j 1))))))
+            (values #f 'shared #f))
+           (else (values slot s-data #f))))))))
+
+  ;; Counts, in spec's donation stats, one donated output moved (reason #f)
+  ;; or copied for reason.
+  (define (count-donation! spec reason)
+    (let ((d (spec-donation spec)))
+      (if (not reason)
+          (vector-set! d 0 (+ 1 (vector-ref d 0)))
+          (let ((copied (vector-ref d 1)))
+            (vector-set! d 1 (if (assq reason copied)
+                                 (map (lambda (x) (if (eq? (car x) reason) (cons reason (+ 1 (cdr x))) x)) copied)
+                                 (append copied (list (cons reason 1)))))))))
+
+  ;; Records, in spec's donation stats, that the memory of donated output
+  ;; output, just moved, holds bytes bytes beyond its elements.
+  (define (note-spare-bytes! spec output bytes)
+    (let* ((d (spec-donation spec)) (spare (vector-ref d 2)))
+      (vector-set! d 2 (cons (cons output bytes)
+                             (remove (lambda (e) (eq? (car e) output)) spare)))))
+
+  ;; Warns, once per function and output, that donated output output of f,
+  ;; of bytes bytes, is copied at each call for reason.  A copy for a
+  ;; reason the caller chose (host-argument), on the first call, or for
+  ;; the reason size, after which the next call moves the output, is only
+  ;; counted.
+  (define (warn-donation-copy! f output argument bytes reason)
+    (when (and (memq reason '(not-in-pool shared))
+               (not (memq output (ssa-function-donation-warned f))))
+      (ssa-function-donation-warned-set! f (cons output (ssa-function-donation-warned f)))
+      ((ssa-function-warning-handler)
+       f
+       (sprintf "~a: output ~a is donated to argument ~a, but on the host device each call copies it (~a bytes) instead of reusing the argument's memory, because ~a. ssa-function-stats counts these copies under donation."
+                (ssa-function-name f) output argument bytes
+                (case reason
+                  ((not-in-pool) "the call does not compute it into memory of its own (it is an argument or a constant returned as it is, or a view of one)")
+                  (else "another output or gradient of the call has the same values, or the argument's values are also an output"))))))
+
+  ;;; ================================================================
   ;;; Calling
   ;;; ================================================================
 
@@ -786,7 +932,9 @@
   ;; gradients and the completion.  Each output is a host array, a device
   ;; array (KEEP, donated outputs, and every output when ASYNC? and not in
   ;; FETCH) or an array future (FETCH); each gradient a host array, or a
-  ;; device array with KEEP-GRADIENTS or ASYNC?.
+  ;; device array with KEEP-GRADIENTS or ASYNC?.  On the host device, a
+  ;; donated output takes over the buffer it was computed in rather than
+  ;; being copied, when it can (see donation-move).
   (define (run-call who f bindings cotangents copy? into keep keep-gradients fetch observe async?
                     #!optional (loop-ask #f))
     ;; LOOP-ASK, for a call that hands a loop to the device, is a vector
@@ -876,6 +1024,8 @@
                (device-args? (any (lambda (b) (and (device-array? (cdr b))
                                                    (not (host-device? (device-array-device (cdr b))))))
                                   bindings))
+               ;; The call traces the program when its context is in trace mode.
+               (first-call? (eq? (context-mode ctx) 'trace))
                (results (run-program! who f spec ctx program request device-args?))
                (completion (or (and request (call-request-completion request))
                                (completed-completion (sprintf "~a call ~a on ~a" fname n (device-label dev)) dev)))
@@ -894,6 +1044,48 @@
                                  (let ((c (copy-concrete-array m)))
                                    (make-array-future (host-device) (lambda () #t) (lambda () c)
                                                       "an output copied to the host")))))
+               ;; On the host device, a donated output takes over its
+               ;; buffer when it can (see donation-move); otherwise it is
+               ;; kept as a copy, and the reason counted.
+               (positions (append (map cdr (spec-outputs spec))
+                                  (filter integer? (map cdr (spec-grads spec)))))
+               (moved '())
+               (kept-donated
+                (lambda (name pos m origin)
+                  (if (device-array? m)
+                      m
+                      (let ((argument (cdr (assq name (ssa-function-donate f)))))
+                        (let-values (((slot x size) (donation-move spec bindings argument pos m results
+                                                                   positions first-call? moved)))
+                          (cond
+                           (slot
+                            (vector-set! (buffer-pool-buffers (morphism-context-pool ctx)) slot x)
+                            (set! moved (cons x moved))
+                            (count-donation! spec #f)
+                            (note-spare-bytes! spec name
+                                               (* (- (vector-ref (buffer-pool-sizes (morphism-context-pool ctx)) slot)
+                                                     (shape-size (morph-shape m)))
+                                                  (dtype-size (morph-dtype m))))
+                            (make-device-array dev (storage-over (array-data m) (morph-shape m) (morph-dtype m))
+                                               (shape-list m) (morph-dtype m) origin))
+                           ((and (eq? x 'size) (<= size (* 2 (shape-size (morph-shape m)))))
+                            ;; The copy gets as many elements as the
+                            ;; buffer, so that the next call that
+                            ;; donates it can move its output.
+                            (count-donation! spec 'size)
+                            (let ((v (allocate-typed-vector (morph-dtype m) size)))
+                              (copy-concrete-array-into m v)
+                              (make-device-array dev (storage-over v (morph-shape m) (morph-dtype m))
+                                                 (shape-list m) (morph-dtype m) origin)))
+                           (else
+                            ;; An output in a buffer more than twice its
+                            ;; size is copied at its own size, so that
+                            ;; it does not hold that buffer.
+                            (count-donation! spec (if (eq? x 'size) 'larger-memory x))
+                            (warn-donation-copy! f name argument
+                                                 (* (shape-size (morph-shape m)) (dtype-size (morph-dtype m)))
+                                                 x)
+                            (as-kept m origin))))))))
                ;; An output that is an argument bound to a device array on
                ;; another device comes back as its placeholder: it is a copy
                ;; of that device array.
@@ -913,7 +1105,9 @@
                               (m (if (device-array? m0) m0 (or (bound-output m0) m0)))
                               (name (car o)))
                          (cons name
-                               (cond ((kept? name) (as-kept m (list 'output fname name n)))
+                               (cond ((and on-host? (memq name donated))
+                                      (kept-donated name (cdr o) m (list 'output fname name n)))
+                                     ((kept? name) (as-kept m (list 'output fname name n)))
                                      ((device-array? m)
                                       (if (memq name fetch) (device-get-async m) (device-get m)))
                                      ((memq name fetch) (as-fetched m))
@@ -1433,7 +1627,23 @@
      twice: bytes, the size of its buffer pool, and allocated-bytes, the
      memory its first call allocated, one buffer per value), and trace:
      dry when the first call's trace computed nothing (see dry-trace),
-     computing when it did, #f before the first call."
+     computing when it did, #f before the first call.  donation counts
+     the donated outputs of calls on the host device: moved, those that
+     took over the memory the call computed them in, and copied, an
+     alist from reasons to the number copied instead.  The reasons are
+     host-argument (a host array was bound to the argument), first-call
+     (the call traced the program), not-in-pool (the output is not
+     computed into memory of its own: an argument or a constant returned
+     as it is), size (the argument's memory differs in size from the
+     memory the call computed the output in; the copy gets that size, so
+     the next call moves it), larger-memory (that memory has more than
+     twice the output's elements, and moving the output would hold it, so
+     each call copies the output at its own size) and shared (another
+     output or gradient has the same values).  not-in-pool and shared warn once per output
+     through ssa-function-warning-handler.  spare-bytes is the memory
+     the moved outputs hold beyond their elements, since memory a call
+     computes into may be larger than the value in it, and
+     spare-by-output the same for each output that holds any."
     (map spec-stats (ssa-function-specs f)))
 
   (define (spec-stats s)
@@ -1448,7 +1658,12 @@
              (trace . ,(spec-trace s))
              (plan . ,(and (ssa-program-replay-plan (spec-program s))
                            (replay-plan-stats (spec-program s))))
-             (memory . ,(context-stats (spec-ctx s))))))
+             (memory . ,(context-stats (spec-ctx s)))
+             (donation (moved . ,(vector-ref (spec-donation s) 0))
+                       (copied . ,(vector-ref (spec-donation s) 1))
+                       (spare-bytes . ,(apply + (map cdr (vector-ref (spec-donation s) 2))))
+                       (spare-by-output . ,(filter (lambda (e) (> (cdr e) 0))
+                                                   (reverse (vector-ref (spec-donation s) 2))))))))
 
   ;; A structural description of x: procedures become proc, numeric
   ;; vectors of more than 256 elements their dtype and length, records

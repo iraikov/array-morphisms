@@ -791,6 +791,16 @@ updated on a device without a second buffer:
   example `output s (f64 ()) is donated to argument s (f64 (2))`.
 - A host array bound to a donated argument is not consumed, and the
   output still comes back as a device array.
+- On the host device, a donated output is not copied. It keeps the
+  memory the call computed it in, and the memory of the consumed device
+  array takes that place for the next call. An output is copied when
+  this cannot work: for example when it is an argument returned as it
+  is, or when another output has the same values. The first such copy
+  gives a warning, through `ssa-function-warning-handler`. An output
+  computed in memory more than twice its size is also copied, without a
+  warning, so that it does not hold that memory. The `donation` entry
+  of `ssa-function-stats` counts the outputs moved and the outputs
+  copied, with the reason for each copy.
 - Using a consumed device array again is an error that names the call
   that consumed it. To keep its value, fetch the output in the call that
   donates it, or take `device-get-async` of the array before that call.
